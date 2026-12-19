@@ -1,6 +1,13 @@
-# TPOT41
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo_dark.png">
+    <img src="assets/logo.png" alt="TPOT41" width="360">
+  </picture>
+</p>
 
-[English](README.md) | [简体中文](README_zh.md)
+<p align="center">
+  <a href="README.md">English</a> | <a href="README_zh.md">简体中文</a>
+</p>
 
 **面向单机八卡昇腾 Ascend 950DT（`dav-3510`）打造的 DeepSeek-V4.1 亚毫秒级（最快 `0.69 ms` TPOT）单流推理引擎 —— 单步 `94` 个原生算子（3 层草稿 + 40 层主干并行验证，`0` 独立 HCCL 算子）纯设备执行仅需 `4.02 ms`（最快 `3.89 ms`），单流实时吐词最高达 `1,453 tokens/s`。**
 
@@ -84,6 +91,8 @@
 | **开放式技术长文与代码生成（`6K` Prefix）** | `4.165 ms` | `47.9%`（`3.39` tok/步） | **`1.229 ms/tok`（`814 tok/s`）** | **`1.011 ms` / `4.093 ms`** |
 | **开放式技术长文与代码生成（`16K` Prefix）** | `4.218 ms` | `37.2%`（`2.86` tok/步） | **`1.476 ms/tok`（`677 tok/s`）** | **`1.061 ms` / `4.215 ms`** |
 
+> **注：为何低熵组 `16K` 的折算 `TPOT`（`0.688 ms`）反而略低于 `6K`（`0.706 ms`）？** 从表 1 的纯硬件单步耗时 `T_step` 看，`6K` 确实更快（`4.016 ms < 4.028 ms`，由于 32 层为固定 `window=128` 滑窗 MLA、仅 8 层扫描压缩索引键，长度翻近 3 倍单步仅微增 `+0.3%`）；但在该低熵续写样本中，`16K` 上下文收敛后的草稿接受率比 `6K` 略高（`97.8%` / `5.88 tok/步` vs `95.1%` / `5.75 tok/步`，`+2.4%`），分母 `τ` 增幅大于 `T_step` 增幅，因此 `TPOT = T_step / τ` 折算略低。
+
 ---
 
 ## 环境依赖
@@ -150,6 +159,8 @@ tpot41/
 ├── README.md             # 英文文档 (English)
 ├── README_zh.md          # 中文文档 (简体中文)
 ├── assets/
+│   ├── logo.png          # 项目 Logo（GitHub 浅色主题透明底 2x Retina）
+│   ├── logo_dark.png     # 项目 Logo（GitHub 深色主题透明底 2x Retina）
 │   └── showcase.gif      # 1.0x 真实倍速 (50 fps) netcat 实时吐词录屏演示
 ├── engine/
 │   ├── backbone.py       # PD 一体 DeepSeek-V4.1 主干 + DSpark 草稿模型 + 常驻 94-Kernel NPUGraph

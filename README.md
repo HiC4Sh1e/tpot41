@@ -1,6 +1,13 @@
-# TPOT41
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo_dark.png">
+    <img src="assets/logo.png" alt="TPOT41" width="360">
+  </picture>
+</p>
 
-[English](README.md) | [简体中文](README_zh.md)
+<p align="center">
+  <a href="README.md">English</a> | <a href="README_zh.md">简体中文</a>
+</p>
 
 **Sub-millisecond (`0.69 ms` TPOT) single-stream inference engine for DeepSeek-V4.1 on a single 8× Ascend 950DT (`dav-3510`) node — executing a full 3-layer draft + 40-layer target speculative step (`94` native kernels, `0` HCCL kernels) in `4.02 ms` (`3.89 ms` min) and streaming up to `1,453 tokens/s` on a single stream.**
 
@@ -84,6 +91,8 @@ To evaluate speculative inference rigorously, **TPOT41** explicitly separates **
 | **Open-Ended Technical Prose & Code (`6K` Prefix)** | `4.165 ms` | `47.9%` (`3.39`) | **`1.229 ms/tok` (`814 tok/s`)** | **`1.011 ms` / `4.093 ms`** |
 | **Open-Ended Technical Prose & Code (`16K` Prefix)** | `4.218 ms` | `37.2%` (`2.86`) | **`1.476 ms/tok` (`677 tok/s`)** | **`1.061 ms` / `4.215 ms`** |
 
+> **Why is `16K` slightly faster than `6K` in the low-entropy row (`0.688 ms` vs. `0.706 ms`)?** On pure hardware step time (`T_step`, Table 1), `6K` is indeed slightly faster (`4.016 ms` vs. `4.028 ms`, `+0.3%`), as 32 of 40 layers use fixed `window=128` sliding-window MLA and only 8 layers scan compressed lightning-index keys. In the `16K` structured continuation test, however, the longer context converged to a slightly higher draft acceptance (`97.8%` / `5.88 tok/step` vs. `95.1%` / `5.75 tok/step`, `+2.4%`), so `TPOT = T_step / τ` amortizes slightly lower.
+
 ---
 
 ## Requirements
@@ -150,6 +159,8 @@ tpot41/
 ├── README.md             # Documentation (English)
 ├── README_zh.md          # Documentation (Simplified Chinese)
 ├── assets/
+│   ├── logo.png          # Project logo (GitHub Light Mode, transparent 2x Retina)
+│   ├── logo_dark.png     # Project logo (GitHub Dark Mode, transparent 2x Retina)
 │   └── showcase.gif      # 1.0x real-time (50 fps) netcat token-streaming capture
 ├── engine/
 │   ├── backbone.py       # PD-integrated DeepSeek-V4.1 + DSpark + permanent 94-kernel NPUGraph
