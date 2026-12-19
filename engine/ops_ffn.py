@@ -1,0 +1,487 @@
+"""Pure TP8 Mega-MoE FFN operators for Target (T=6 + chunked prefill) and DSpark Draft (T=5)."""
+from __future__ import annotations
+
+import ctypes
+from functools import lru_cache
+from pathlib import Path
+import torch
+import torch.distributed as dist
+
+from .comm import DirectReduce
+
+_BUILD_DIR = Path(__file__).resolve().parents[1] / "csrc" / "build"
+D, H = 5120, 2304
+BF, FP, U8, I32 = torch.bfloat16, torch.float32, torch.uint8, torch.int32
+
+_FFN_ARGTYPES = [
+    ctypes.POINTER(ctypes.c_void_p),
+    ctypes.c_uint,
+    ctypes.c_uint,
+    ctypes.c_float,
+    ctypes.c_float,
+    ctypes.c_float,
+    ctypes.c_float,
+    ctypes.c_void_p,
+]
+
+
+def _alloc_aligned(shape: tuple[int, ...], dtype: torch.dtype, device: torch.device, align: int = 64) -> torch.Tensor:
+    elem = torch.empty((), dtype=dtype).element_size()
+    pad_elems = align // elem + 1
+    numel = 1
+    for s in shape:
+        numel *= s
+    raw = torch.empty((numel + pad_elems,), dtype=dtype, device=device)
+    rem = raw.data_ptr() % align
+    off = 0 if rem == 0 else (align - rem) // elem
+    return raw[off : off + numel].view(shape)
+
+
+def mx4_lut(device: torch.device) -> torch.Tensor:
+    pos = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device="cpu")
+    codes = torch.cat((pos, -pos)).to(torch.float8_e4m3fn).view(U8)
+    byte = torch.arange(256, device="cpu")
+    return torch.stack((codes[byte & 15], codes[byte >> 4])).to(device).contiguous()
+
+
+def shard_shared(up: torch.Tensor, down: torch.Tensor, rank: int) -> tuple[torch.Tensor, torch.Tensor]:
+    w = H // 8  # 288
+    start = rank * w
+    return (
+        up.reshape(2, H, D)[:, start : start + w].contiguous().view(2 * w, D),
+        down[:, start : start + w].contiguous(),
+    )
+
+
+def nd_to_mx80(w: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Convert ND MXFP4 [E, N, K//2] + E8M0 [E, N, K//32] to mode-80 fractal NZ panels."""
+    e, n, kh = w.shape
+    wu = w.view(U8)
+    t = wu.view(e, n // 64, 4, 2, 8, kh // 128, 8, 16).permute(0, 1, 5, 6, 2, 4, 7, 3).contiguous()
+    lo, hi = t[..., 0].contiguous(), t[..., 1].contiguous()
+    even = (lo & 15) | ((hi & 15) << 4)
+    odd = ((lo >> 4) & 15) | (hi & 240)
+    b = torch.stack((even, odd), dim=-1).reshape(e, n, kh).contiguous()
+    sb = (
+        s.view(e, n // 64, 4, 16, kh // 128, 4, 2)
+        .permute(0, 1, 4, 2, 5, 3, 6)
+        .reshape(e, n, kh // 16)
+        .contiguous()
+    )
+    return b, sb
+
+
+@lru_cache(16)
+def _transpose_perm(local_experts: int, channels: int, device: torch.device):
+    ids = []
+    for lane in range(8):
+        for e in range(local_experts):
+            extra = e % 8
+            first = lane + int(lane > extra)
+            cnt = 1 + int(lane == extra)
+            for c in range(channels):
+                start = (e * channels + c) * 9 + first
+                ids.extend(range(start, start + cnt))
+    return torch.tensor(ids, device=device, dtype=torch.long)
+
+
+@lru_cache(16)
+def _db_panel_perm(total_experts: int, panels_per_rank: int, rank: int, device: torch.device):
+    idx = [0] * (panels_per_rank * 80)
+    for e in range(total_experts):
+        prefix = e + (e >> 3) + int((e & 7) > rank)
+        blocks = 1 + int((e & 7) == rank)
+        for n in range(80):
+            for sub in range(blocks):
+                src = prefix * 80 + n * blocks + sub
+                dst = (prefix + sub) * 80 + n
+                idx[dst] = src
+    return torch.tensor(idx, dtype=torch.long, device=device)
+
+
+def _redistribute_bank(
+    x: torch.Tensor, *, local_experts: int, total_experts: int, up: bool, is_scale: bool, rank: int
+) -> torch.Tensor:
+    panels_per_rank = local_experts * 9
+    channels = 2 if up else x.shape[1]
+    perm = _transpose_perm(local_experts, channels, x.device)
+    records = x.contiguous().view(torch.int8).view(len(perm), -1)
+    send = records.index_select(0, perm)
+    recv = torch.empty_like(send)
+    dist.all_to_all_single(recv.view(8, -1), send.view(8, -1))
+    t = recv.view(U8).view_as(x)
+    if up:
+        if is_scale:
+            y = t.view(panels_per_rank, 4, 2, 20, 4, 128).permute(0, 1, 3, 2, 4, 5).contiguous()
+        else:
+            y = t.view(panels_per_rank, 4, 2, 20, 8, 4, 256).permute(0, 1, 3, 4, 2, 5, 6).contiguous()
+        return y.view_as(x)
+    pperm = _db_panel_perm(total_experts, panels_per_rank, rank, x.device)
+    pm = t.view(panels_per_rank * 80, -1).index_select(0, pperm)
+    if is_scale:
+        return pm.view(panels_per_rank, 64, 5, 128).contiguous().view_as(x)
+    return (
+        pm.view(panels_per_rank, 80, 8, 4, 256)
+        .permute(0, 2, 1, 3, 4)
+        .reshape(panels_per_rank, 8, 64, 5, 256)
+        .permute(0, 2, 1, 3, 4)
+        .contiguous()
+        .view_as(x)
+    )
+
+
+def target_schema(t: int = 6) -> dict[str, tuple[torch.dtype, tuple[int, ...]]]:
+    w = H // 8
+    res, vec, mix = (BF, (t, 1, 4, D)), (FP, (t, 1, 4)), (FP, (t, 1, 4, 4))
+    return dict(
+        x=(BF, (t, D)),
+        gate=(BF, (384, D)),
+        bias=(FP, (768,)),
+        shup=(BF, (2 * w, D)),
+        shdown=(BF, (D, w)),
+        a=(U8, (1, D // 256, 4096)),
+        b=(U8, (48, 2 * H // 64, D // 256, 8192)),
+        sa=(U8, (1, D // 256, 128)),
+        sb=(U8, (48, 2 * H // 64, D // 256, 512)),
+        da=(U8, (6 * t, H // 256, 4096)),
+        db=(U8, (48, D // 64, H // 256, 8192)),
+        dsa=(U8, (6 * t, H // 256, 128)),
+        dsb=(U8, (48, D // 64, H // 256, 512)),
+        table=(U8, (2, 256)),
+        ids=(I32, (2 * t, 8)),
+        coeff=(FP, (t, 8)),
+        up=(FP, (t, 6 * t, 2 * H)),
+        down=(FP, (t, 6 * t, D)),
+        logits=(FP, (t, 384)),
+        xq=(BF, (t, D)),
+        shared_up=(FP, (t, 2 * w)),
+        mid=(BF, (t, w)),
+        shared=(FP, (t, D)),
+        out=(FP, (t, D)),
+        h=res,
+        attn=(FP, (t, 1, D)),
+        post=vec,
+        comb=mix,
+        pre=vec,
+        fn=(FP, (24, 4 * D)),
+        base=(FP, (24,)),
+        scale=(FP, (3,)),
+        norm=(FP, (D,)),
+        res=res,
+        raw=(BF, (t, D)),
+        tmp=(FP, (t, 40, 32)),
+        next_pre=vec,
+        next_post=vec,
+        next_comb=mix,
+    )
+
+
+def draft_schema(t: int = 5) -> dict[str, tuple[torch.dtype, tuple[int, ...]]]:
+    w = H // 8
+    res, vec, mix = (BF, (t, 1, 4, D)), (FP, (t, 1, 4)), (FP, (t, 1, 4, 4))
+    return dict(
+        x=(BF, (t, D)),
+        gate=(BF, (128, D)),
+        bias=(FP, (128,)),
+        shup=(BF, (2 * w, D)),
+        shdown=(BF, (D, w)),
+        a=(U8, (1, D // 256, 4096)),
+        b=(U8, (16, 2 * H // 64, D // 256, 8192)),
+        sa=(U8, (1, D // 256, 128)),
+        sb=(U8, (16, 2 * H // 64, D // 256, 512)),
+        da=(U8, (6 * t, 4096)),
+        db=(U8, (16, D // 64, 9, 8192)),
+        dsa=(U8, (6 * t, 128)),
+        dsb=(U8, (16, D // 64, 9, 512)),
+        table=(U8, (2, 256)),
+        ids=(I32, (t, 8)),
+        coeff=(FP, (t, 8)),
+        up=(FP, (t, 3 * t, 1024)),
+        down=(FP, (t, D)),
+        logits=(FP, (max(t, 4), 128)),
+        xq=(BF, (t, D)),
+        shared_up=(FP, (t, 2 * w)),
+        mid=(BF, (t, w)),
+        shared=(FP, (t, D)),
+        out=(FP, (t, D)),
+        h=res,
+        attn=(FP, (t, 1, D)),
+        post=vec,
+        comb=mix,
+        pre=vec,
+        fn=(FP, (24, 4 * D)),
+        base=(FP, (24,)),
+        scale=(FP, (3,)),
+        norm=(FP, (D,)),
+        res=res,
+        raw=(BF, (t, D)),
+        tmp=(FP, (t, 40, 32)),
+        next_pre=vec,
+        next_post=vec,
+        next_comb=mix,
+    )
+
+
+class TargetMoE:
+    """Permanent 40-layer Pure TP8 Mega-MoE runner (supports T=6 decode & chunked prefill)."""
+
+    def __init__(self, layers: list, rank: int, so_path: str | Path | None = None):
+        path = Path(so_path or (_BUILD_DIR / "libmoe.so")).resolve(strict=True)
+        self.lib = ctypes.CDLL(str(path))
+        self.fn = self.lib.project_ffn_tp8_bf16
+        self.fn.argtypes = _FFN_ARGTYPES
+        self.fn.restype = ctypes.c_int
+        self.rank = int(rank)
+        self.stream = int(torch.npu.current_stream().npu_stream)
+        self.spec_keys = tuple(target_schema(6).keys())
+        spec = target_schema(6)
+        dev = layers[0].f.fn.device
+        lut_buf = mx4_lut(dev)
+
+        self.layers: list[tuple[dict[str, torch.Tensor], ctypes.Array, tuple[float, float, float, float]]] = []
+        for idx, dec_layer in enumerate(layers):
+            m, hc = dec_layer.moe, dec_layer.f
+            b_mx, sb_mx = nd_to_mx80(m.up[0], m.up[1])
+            m.up = None
+            b = _redistribute_bank(
+                b_mx.view(spec["b"][1]), local_experts=48, total_experts=384, up=True, is_scale=False, rank=self.rank
+            )
+            del b_mx
+            sb = _redistribute_bank(
+                sb_mx.view(spec["sb"][1]), local_experts=48, total_experts=384, up=True, is_scale=True, rank=self.rank
+            )
+            del sb_mx
+
+            db_mx, dsb_mx = nd_to_mx80(m.down[0], m.down[1])
+            m.down = None
+            db = _redistribute_bank(
+                db_mx.view(spec["db"][1]), local_experts=48, total_experts=384, up=False, is_scale=False, rank=self.rank
+            )
+            del db_mx
+            dsb = _redistribute_bank(
+                dsb_mx.view(spec["dsb"][1]), local_experts=48, total_experts=384, up=False, is_scale=True, rank=self.rank
+            )
+            del dsb_mx
+
+            shup, shdown = shard_shared(m.shared13, m.shared2, self.rank)
+            m.shared13 = m.shared2 = None
+
+            gate = m.gate.to(BF).contiguous()
+            m.gate = None
+            bias = _alloc_aligned((768,), FP, dev, 64)
+            bias.zero_()
+            bias[:384].copy_(m.bias.float())
+            m.bias = None
+
+            v: dict[str, torch.Tensor] = dict(
+                gate=gate,
+                bias=bias,
+                shup=shup,
+                shdown=shdown,
+                b=b,
+                sb=sb,
+                db=db,
+                dsb=dsb,
+                fn=hc.fn,
+                base=hc.base,
+                scale=hc.scale,
+                norm=hc.norm,
+                table=lut_buf.clone(),
+            )
+            for key, (dtype, shape) in spec.items():
+                if key in v or key in ("h", "attn", "post", "comb", "pre"):
+                    continue
+                buf = _alloc_aligned(shape, dtype, dev, 64 if key == "ids" else 32)
+                if key in ("a", "da"):
+                    buf.zero_()
+                elif key in ("sa", "dsa"):
+                    buf.fill_(127)
+                v[key] = buf
+
+            ptrs = (ctypes.c_void_p * 39)()
+            for slot_i, k in enumerate(self.spec_keys):
+                if k in v:
+                    ptrs[slot_i] = v[k].data_ptr()
+            scalars = (float(m.temp), float(m.scale), float(hc.eps), float(hc.rms_eps))
+            self.layers.append((v, ptrs, scalars))
+            if (idx + 1) % 8 == 0:
+                torch.npu.empty_cache()
+        torch.npu.empty_cache()
+
+    def __call__(
+        self,
+        layer_idx: int,
+        h: torch.Tensor,
+        attn: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        pre: torch.Tensor,
+    ):
+        v, ptrs, scalars = self.layers[layer_idx]
+        # Indices 24..28 in target_schema(6) are (h, attn, post, comb, pre)
+        ptrs[24] = h.data_ptr()
+        ptrs[25] = attn.data_ptr()
+        ptrs[26] = post.data_ptr()
+        ptrs[27] = comb.data_ptr()
+        ptrs[28] = pre.data_ptr()
+        rc = self.fn(ptrs, 6, self.rank, *scalars, ctypes.c_void_p(self.stream))
+        if rc != 0:
+            raise RuntimeError(f"TargetMoE failed at layer {layer_idx} (rc={rc})")
+        return v["res"], v["out"].view(6, 1, D), v["next_pre"], v["next_post"], v["next_comb"]
+
+    def run_prefill(
+        self,
+        layer_idx: int,
+        h: torch.Tensor,
+        attn_out: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        pre: torch.Tensor,
+    ):
+        """Token-wise exact 6-row chunked FFN for arbitrary prefill length S >= 1 (0 extra HBM)."""
+        s = h.size(1)
+        hs = h.reshape(s, 1, 4, D)
+        as_ = attn_out.float().reshape(s, 1, D)
+        pos = post.reshape(s, 1, 4)
+        cos = comb.reshape(s, 1, 4, 4)
+        prs = pre.reshape(s, 1, 4)
+
+        res_list, out_list, pre_list, post_list, comb_list = [], [], [], [], []
+        for lo in range(0, s, 6):
+            r = min(6, s - lo)
+            hi = lo + r
+            if r == 6:
+                r6, o6, pr6, po6, co6 = self(
+                    layer_idx,
+                    hs[lo:hi].contiguous(),
+                    as_[lo:hi].contiguous(),
+                    pos[lo:hi].contiguous(),
+                    cos[lo:hi].contiguous(),
+                    prs[lo:hi].contiguous(),
+                )
+            else:
+                pad6 = lambda t: torch.cat([t, t[:1].expand(6 - r, *t.shape[1:])], dim=0).contiguous()
+                r6, o6, pr6, po6, co6 = self(
+                    layer_idx,
+                    pad6(hs[lo:hi]),
+                    pad6(as_[lo:hi]),
+                    pad6(pos[lo:hi]),
+                    pad6(cos[lo:hi]),
+                    pad6(prs[lo:hi]),
+                )
+            res_list.append(r6[:r].clone())
+            out_list.append(o6[:r].clone())
+            pre_list.append(pr6[:r].clone())
+            post_list.append(po6[:r].clone())
+            comb_list.append(co6[:r].clone())
+
+        return (
+            torch.cat(res_list, dim=0).view(1, s, 4, D),
+            torch.cat(out_list, dim=0).view(1, s, D),
+            torch.cat(pre_list, dim=0).view(1, s, 4),
+            torch.cat(post_list, dim=0).view(1, s, 4),
+            torch.cat(comb_list, dim=0).view(1, s, 4, 4),
+        )
+
+
+class DraftMoE:
+    """Permanent 3-stage Pure TP8 Draft Mega-MoE runner (T=5)."""
+
+    def __init__(self, stages: list, reducer: DirectReduce, so_path: str | Path | None = None):
+        path = Path(so_path or (_BUILD_DIR / "libdraft_ffn.so")).resolve(strict=True)
+        self.lib = ctypes.CDLL(str(path))
+        self.fn = self.lib.project_draft_ffn_tp8_ext
+        self.fn.argtypes = _FFN_ARGTYPES[:-1] + [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+        self.fn.restype = ctypes.c_int
+        self.rank, self.windows = reducer.windows()
+        self.stream = int(torch.npu.current_stream().npu_stream)
+        self.spec_keys = tuple(draft_schema(5).keys())
+        spec = draft_schema(5)
+        dev = stages[0].f.fn.device
+        lut_buf = mx4_lut(dev)
+
+        self.stages: list[tuple[dict[str, torch.Tensor], ctypes.Array, tuple[float, float, float, float]]] = []
+        for stage in stages:
+            m, hc = stage.moe, stage.f
+            b_mx, sb_mx = nd_to_mx80(m.up[0], m.up[1])
+            m.up = None
+            b = _redistribute_bank(
+                b_mx.view(spec["b"][1]), local_experts=16, total_experts=128, up=True, is_scale=False, rank=self.rank
+            )
+            del b_mx
+            sb = _redistribute_bank(
+                sb_mx.view(spec["sb"][1]), local_experts=16, total_experts=128, up=True, is_scale=True, rank=self.rank
+            )
+            del sb_mx
+
+            db_mx, dsb_mx = nd_to_mx80(m.down[0], m.down[1])
+            m.down = None
+            db = _redistribute_bank(
+                db_mx.view(spec["db"][1]), local_experts=16, total_experts=128, up=False, is_scale=False, rank=self.rank
+            )
+            del db_mx
+            dsb = _redistribute_bank(
+                dsb_mx.view(spec["dsb"][1]), local_experts=16, total_experts=128, up=False, is_scale=True, rank=self.rank
+            )
+            del dsb_mx
+
+            shup, shdown = shard_shared(m.shared13, m.shared2, self.rank)
+            m.shared13 = m.shared2 = None
+            gate = m.gate.to(BF).contiguous()
+            m.gate = None
+            bias = _alloc_aligned((128,), FP, dev, 64)
+            bias.copy_(m.bias.float())
+            m.bias = None
+
+            v: dict[str, torch.Tensor] = dict(
+                gate=gate,
+                bias=bias,
+                shup=shup,
+                shdown=shdown,
+                b=b,
+                sb=sb,
+                db=db,
+                dsb=dsb,
+                fn=hc.fn,
+                base=hc.base,
+                scale=hc.scale,
+                norm=hc.norm,
+                table=lut_buf.clone(),
+            )
+            for key, (dtype, shape) in spec.items():
+                if key in v or key in ("h", "attn", "post", "comb", "pre"):
+                    continue
+                buf = _alloc_aligned(shape, dtype, dev, 64 if key == "ids" else 32)
+                if key in ("a", "da"):
+                    buf.zero_()
+                elif key in ("sa", "dsa"):
+                    buf.fill_(127)
+                v[key] = buf
+
+            ptrs = (ctypes.c_void_p * 39)()
+            for slot_i, k in enumerate(self.spec_keys):
+                if k in v:
+                    ptrs[slot_i] = v[k].data_ptr()
+            scalars = (float(m.temp), float(m.scale), float(hc.eps), float(hc.rms_eps))
+            self.stages.append((v, ptrs, scalars))
+        torch.npu.empty_cache()
+
+    def __call__(
+        self,
+        stage_idx: int,
+        h: torch.Tensor,
+        attn: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        pre: torch.Tensor,
+    ):
+        v, ptrs, scalars = self.stages[stage_idx]
+        ptrs[24] = h.data_ptr()
+        ptrs[25] = attn.data_ptr()
+        ptrs[26] = post.data_ptr()
+        ptrs[27] = comb.data_ptr()
+        ptrs[28] = pre.data_ptr()
+        rc = self.fn(ptrs, 5, self.rank, *scalars, self.windows, ctypes.c_void_p(self.stream))
+        if rc != 0:
+            raise RuntimeError(f"DraftMoE failed at stage {stage_idx} (rc={rc})")
+        return v["res"], v["out"].view(5, 1, D), v["next_pre"], v["next_post"], v["next_comb"]

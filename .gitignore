@@ -1,0 +1,16 @@
+# Compiled native libraries & build logs
+csrc/build/
+*.so
+*.o
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+
+# Ascend runtime scratch & logs
+.ascend_work/
+*.log
+
+# OS / editor files
+.DS_Store
+*.swp
