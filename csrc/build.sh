@@ -13,6 +13,7 @@ if [[ -z "${ASCEND_HOME_PATH:-}" ]]; then
     else
         for cand in \
             "/usr/local/Ascend/cann" \
+            /usr/local/Ascend/cann-* \
             "/usr/local/Ascend/ascend-toolkit/latest"
         do
             if [[ -x "$cand/bin/bisheng" ]]; then

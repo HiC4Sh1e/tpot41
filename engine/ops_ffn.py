@@ -4,8 +4,10 @@ from __future__ import annotations
 import ctypes
 from functools import lru_cache
 from pathlib import Path
+import warnings
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
 
 from .comm import DirectReduce
 
@@ -130,6 +132,67 @@ def _redistribute_bank(
     )
 
 
+def _redistribute_sym288(
+    w13_q: torch.Tensor, w13_s: torch.Tensor, w2_q: torch.Tensor, w2_s: torch.Tensor, spec: dict
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Redistribute 48 local experts/rank into uniform 288-channel zero-skew TP8 NZ panels across 384 experts."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*allow_internel_format.*")
+        u8_13, s8_13 = w13_q.view(U8), w13_s.view(U8)
+        wq2 = u8_13.view(48, 2, 8, 288, D // 2).permute(2, 0, 1, 3, 4).contiguous()
+        ws2 = s8_13.view(48, 2, 8, 288, D // 32).permute(2, 0, 1, 3, 4).contiguous()
+
+        wqm = wq2[:, :, :, :256, :].reshape(8 * 48 * 4, 8, 2, 8, 20, 8, 16).permute(0, 4, 5, 1, 3, 6, 2).contiguous()
+        lo, hi = wqm[..., 0], wqm[..., 1]
+        bm_s = torch.stack(((lo & 15) | ((hi & 15) << 4), ((lo >> 4) & 15) | (hi & 240)), dim=-1).reshape(8, -1).contiguous()
+        del wqm, lo, hi
+        bm_r = torch.empty_like(bm_s)
+        dist.all_to_all_single(bm_r, bm_s)
+        del bm_s
+
+        wqt = wq2[:, :, :, 256:, :].reshape(8 * 48, 4, 2, 8, 20, 8, 16).permute(0, 4, 5, 1, 3, 6, 2).contiguous()
+        del wq2
+        lot, hit = wqt[..., 0], wqt[..., 1]
+        bt_s = torch.stack(((lot & 15) | ((hit & 15) << 4), ((lot >> 4) & 15) | (hit & 240)), dim=-1).reshape(8, -1).contiguous()
+        del wqt, lot, hit
+        bt_r = torch.empty_like(bt_s)
+        dist.all_to_all_single(bt_r, bt_s)
+        del bt_s
+        b = torch.cat([bm_r.reshape(-1), bt_r.reshape(-1)], dim=0).view(spec["b"][1])
+        del bm_r, bt_r
+
+        sbm_s = ws2[:, :, :, :256, :].reshape(8, 48, 4, 8, 16, 20, 4, 2).permute(0, 1, 2, 5, 3, 6, 4, 7).reshape(8, -1).contiguous()
+        sbm_r = torch.empty_like(sbm_s)
+        dist.all_to_all_single(sbm_r, sbm_s)
+        del sbm_s
+        sbt_s = ws2[:, :, :, 256:, :].reshape(8, 48, 1, 4, 16, 20, 4, 2).permute(0, 1, 2, 5, 3, 6, 4, 7).reshape(8, -1).contiguous()
+        del ws2
+        sbt_r = torch.empty_like(sbt_s)
+        dist.all_to_all_single(sbt_r, sbt_s)
+        del sbt_s
+        sb = torch.cat([sbm_r.reshape(-1), sbt_r.reshape(-1)], dim=0).view(spec["sb"][1])
+        del sbm_r, sbt_r
+
+        u8_2, s8_2 = w2_q.view(U8), w2_s.view(U8)
+        w2q = u8_2.view(48, 64, 5, 2, 8, 8, 9, 16).permute(5, 0, 1, 6, 2, 4, 7, 3).contiguous()
+        lo2, hi2 = w2q[..., 0], w2q[..., 1]
+        db_s = torch.stack(((lo2 & 15) | ((hi2 & 15) << 4), ((lo2 >> 4) & 15) | (hi2 & 240)), dim=-1).reshape(8, -1).contiguous()
+        del w2q, lo2, hi2
+        db_r = torch.empty_like(db_s)
+        dist.all_to_all_single(db_r, db_s)
+        del db_s
+        db = db_r.view(spec["db"][1])
+
+        w2s = F.pad(s8_2.view(48, D, 8, 9).permute(2, 0, 1, 3), (0, 1), value=127).contiguous()
+        dsb_s = w2s.view(8, 48, 64, 5, 16, 5, 2).permute(0, 1, 2, 3, 5, 4, 6).reshape(8, -1).contiguous()
+        del w2s
+        dsb_r = torch.empty_like(dsb_s)
+        dist.all_to_all_single(dsb_r, dsb_s)
+        del dsb_s
+        dsb = dsb_r.view(spec["dsb"][1])
+    return b, sb, db, dsb
+
+
 def target_schema(t: int = 6) -> dict[str, tuple[torch.dtype, tuple[int, ...]]]:
     w = H // 8
     res, vec, mix = (BF, (t, 1, 4, D)), (FP, (t, 1, 4)), (FP, (t, 1, 4, 4))
@@ -146,7 +209,7 @@ def target_schema(t: int = 6) -> dict[str, tuple[torch.dtype, tuple[int, ...]]]:
         da=(U8, (6 * t, H // 256, 4096)),
         db=(U8, (48, D // 64, H // 256, 8192)),
         dsa=(U8, (6 * t, H // 256, 128)),
-        dsb=(U8, (48, D // 64, H // 256, 512)),
+        dsb=(U8, (384, 64, 800)),
         table=(U8, (2, 256)),
         ids=(I32, (2 * t, 8)),
         coeff=(FP, (t, 8)),
@@ -241,27 +304,8 @@ class TargetMoE:
         self.layers: list[tuple[dict[str, torch.Tensor], ctypes.Array, tuple[float, float, float, float]]] = []
         for idx, dec_layer in enumerate(layers):
             m, hc = dec_layer.moe, dec_layer.f
-            b_mx, sb_mx = nd_to_mx80(m.up[0], m.up[1])
-            m.up = None
-            b = _redistribute_bank(
-                b_mx.view(spec["b"][1]), local_experts=48, total_experts=384, up=True, is_scale=False, rank=self.rank
-            )
-            del b_mx
-            sb = _redistribute_bank(
-                sb_mx.view(spec["sb"][1]), local_experts=48, total_experts=384, up=True, is_scale=True, rank=self.rank
-            )
-            del sb_mx
-
-            db_mx, dsb_mx = nd_to_mx80(m.down[0], m.down[1])
-            m.down = None
-            db = _redistribute_bank(
-                db_mx.view(spec["db"][1]), local_experts=48, total_experts=384, up=False, is_scale=False, rank=self.rank
-            )
-            del db_mx
-            dsb = _redistribute_bank(
-                dsb_mx.view(spec["dsb"][1]), local_experts=48, total_experts=384, up=False, is_scale=True, rank=self.rank
-            )
-            del dsb_mx
+            b, sb, db, dsb = _redistribute_sym288(m.up[0], m.up[1], m.down[0], m.down[1], spec)
+            m.up = m.down = None
 
             shup, shdown = shard_shared(m.shared13, m.shared2, self.rank)
             m.shared13 = m.shared2 = None

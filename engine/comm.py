@@ -121,14 +121,23 @@ class CommOps:
         u32 = ct.c_uint32
         self._embed_fn = _fn(
             self.lib,
-            "ag_comm_sharded_embed_bf16",
-            _PTR, _PTR, _PTR, u32, u32, u32, u32, ct.POINTER(_PTR), _PTR,
+            "ag_comm_sharded_embed_rep_bf16",
+            _PTR, _PTR, _PTR, u32, u32, u32, u32, u32, ct.POINTER(_PTR), _PTR,
         )
 
-    def sharded_embed(self, ids: torch.Tensor, shard_embed: torch.Tensor) -> torch.Tensor:
+    def sharded_embed(
+        self,
+        ids: torch.Tensor,
+        shard_embed: torch.Tensor,
+        *,
+        repeat: int = 1,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         ids_c = ids.contiguous()
         rows_per_rank, dim = shard_embed.shape
-        out = shard_embed.new_empty((*ids_c.shape, dim))
+        if out is None:
+            shape = (*ids_c.shape, dim) if repeat == 1 else (ids_c.numel(), 1, repeat, dim)
+            out = shard_embed.new_empty(shape)
         stream = int(torch.npu.current_stream(ids_c.device).npu_stream)
         rc = self._embed_fn(
             out.data_ptr(),
@@ -137,10 +146,11 @@ class CommOps:
             int(ids_c.numel()),
             int(rows_per_rank),
             int(dim),
+            int(repeat),
             int(self.rank),
             self.win,
             stream,
         )
         if rc != 0:
-            raise RuntimeError(f"ag_comm_sharded_embed_bf16 failed ({rc})")
+            raise RuntimeError(f"ag_comm_sharded_embed_rep_bf16 failed ({rc})")
         return out

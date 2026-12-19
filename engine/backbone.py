@@ -709,7 +709,7 @@ def _build_base_prefix_ids(tokenizer: Tokenizer, target_len: int = BASE_POS) -> 
 
 
 class TPOTEngine:
-    """Single-stream 8-card PD-integrated DeepSeek-V4.1 engine with permanent 96-kernel NPUGraph."""
+    """Single-stream 8-card PD-integrated DeepSeek-V4.1 engine with permanent 94-kernel NPUGraph."""
 
     @torch.inference_mode()
     def __init__(self, model_dir: str | Path, *, max_seq_len: int = 524288):
@@ -764,9 +764,9 @@ class TPOTEngine:
         self.base_draft_rings = [s.ring.clone() for s in self.draft.stages]
         self.base_history = self.model.hash.history.clone()
 
-        # Capture permanent 96-kernel speculative NPUGraph covering [1024 .. stop_pos)
+        # Capture permanent 94-kernel speculative NPUGraph covering [1024 .. stop_pos)
         if self.rank == 0:
-            print("[TPOT41] Capturing permanent 96-kernel speculative NPUGraph ...", flush=True)
+            print("[TPOT41] Capturing permanent 94-kernel speculative NPUGraph ...", flush=True)
         self._init_spec_graph()
         torch.npu.synchronize()
         dist.barrier()
@@ -871,9 +871,8 @@ class TPOTEngine:
             stop=self.stop_pos,
         )
 
-        # 2. DSpark Draft Propose (5 tokens, 8 kernels total)
-        self.g_draft_ids[:, :1].copy_(self.g_token)
-        dh = self.comm_ops.sharded_embed(self.g_draft_ids, self.model.embed).view(5, 1, 1, 5120).expand(-1, -1, 4, -1).contiguous()
+        # 2. DSpark Draft Propose (5 tokens, 7 fused native kernels total — zero PyTorch copy/clone ops!)
+        dh = self.comm_ops.sharded_embed(self.g_draft_ids, self.model.embed, repeat=4, out=self.g_draft_h)
         dpre = self.g_draft_pre
         dpending = None
         for s_idx in range(3):
@@ -955,9 +954,15 @@ class TPOTEngine:
 
     def _init_spec_graph(self) -> None:
         dev = self.device
-        self.g_token = self.base_anchor.contiguous().clone()
+        self.g_draft_ids = torch.full(
+            (1, 5), int(self.draft.c.dspark_noise_token_id), dtype=torch.int64, device=dev
+        )
+        # Alias g_token directly to slot 0 of g_draft_ids to eliminate per-step copy kernel inside NPUGraph
+        self.g_token = self.g_draft_ids[:, :1]
+        self.g_token.copy_(self.base_anchor)
+        self.g_draft_h = torch.empty((5, 1, 4, 5120), dtype=torch.bfloat16, device=dev)
         self.g_words = torch.empty((1, self.stop_pos - self.start_pos), dtype=torch.int64, device=dev)
-        # Single 80-byte packet combining [cursor, keep, accepted] (3x int32) + [target_0..5] (6x int64) for 1-D2H sync
+        # Single 80-byte packet combining [cursor, keep, accepted] (3x int32) + [target_0..5] (6x int64)
         self.g_out_pkt = torch.zeros((10,), dtype=torch.int64, device=dev)
         self.g_ctrl = self.g_out_pkt[:2].view(torch.int32)[:3]
         self.g_cursor, self.g_keep, self.g_accepted = self.g_ctrl.split(1)
@@ -968,10 +973,14 @@ class TPOTEngine:
         self.g_proposed = torch.empty((1, 5), dtype=torch.int64, device=dev)
         self.g_block = torch.empty((1, 6), dtype=torch.int64, device=dev)
         self.g_tap = torch.empty((6, 3, 5120), dtype=torch.bfloat16, device=dev)
-        self.g_draft_ids = torch.full(
-            (1, 5), int(self.draft.c.dspark_noise_token_id), dtype=torch.int64, device=dev
-        )
         self.g_draft_pre = self.model.onehot.expand(5, 1, 4).contiguous()
+
+        # 2-slot async D2H pipeline to overlap UTF-8 BPE decode + TCP streaming 100% with next NPUGraph step
+        self.d2h_stream = torch.npu.Stream(device=dev)
+        self.g_pkt_ring = torch.zeros((2, 10), dtype=torch.int64, device=dev)
+        self.g_pkt_cpu = torch.zeros((2, 10), dtype=torch.int64, pin_memory=True)
+        self.g_pkt_ready = [torch.npu.Event(), torch.npu.Event()]
+        self.g_pkt_copied = [torch.npu.Event(), torch.npu.Event()]
 
         # Save compressed bank slots [1024..1032) touched during warmup & capture
         saved_banks = []
@@ -1054,19 +1063,42 @@ class TPOTEngine:
         emitted_decode = 0
         total_accepted = 0
         rounds = 0
-        decode_ms = 0.0
         round_lats_ms: list[float] = []
         tok_itls_ms: list[float] = []
         limit = max_new_tokens - 1
+        write_idx = 0
+        read_idx = 0
+
+        def _enqueue_next() -> None:
+            nonlocal write_idx
+            slot = write_idx & 1
+            write_idx += 1
+            with torch.npu.stream(self.stream):
+                self.npu_graph.replay()
+                self.g_pkt_ring[slot].copy_(self.g_out_pkt)
+                self.g_pkt_ready[slot].record(self.stream)
+            with torch.npu.stream(self.d2h_stream):
+                self.d2h_stream.wait_event(self.g_pkt_ready[slot])
+                self.g_pkt_cpu[slot].copy_(self.g_pkt_ring[slot], non_blocking=True)
+                self.g_pkt_copied[slot].record(self.d2h_stream)
 
         torch.npu.synchronize()
-        while emitted_decode < limit and pos < self.stop_pos - 6:
-            t_r0 = time.perf_counter()
-            self.npu_graph.replay()
-            pkt_cpu = self.g_out_pkt.cpu()
-            dt_ms = (time.perf_counter() - t_r0) * 1000.0
-            decode_ms += dt_ms
+        t_decode_start = time.perf_counter()
+        t_prev = t_decode_start
+        if limit > 0 and pos < self.stop_pos - 6:
+            _enqueue_next()
+            if limit > 6 and pos + 6 < self.stop_pos - 6:
+                _enqueue_next()
 
+        while read_idx < write_idx:
+            rslot = read_idx & 1
+            read_idx += 1
+            self.g_pkt_copied[rslot].synchronize()
+            t_now = time.perf_counter()
+            dt_ms = (t_now - t_prev) * 1000.0
+            t_prev = t_now
+
+            pkt_cpu = self.g_pkt_cpu[rslot]
             new_pos, n_keep, n_acc = pkt_cpu[:2].view(torch.int32)[:3].tolist()
             rounds += 1
             round_lats_ms.append(dt_ms)
@@ -1090,8 +1122,23 @@ class TPOTEngine:
 
             emitted_decode += len(out_slice)
             total_accepted += min(n_acc, len(out_slice))
+            in_flight = write_idx - read_idx
             done = hit_eos or emitted_decode >= limit or pos >= self.stop_pos - 6
+
+            # Enqueue next lookahead step BEFORE yielding to host BPE decode & socket I/O
+            if (
+                not done
+                and in_flight < 2
+                and emitted_decode + 6 * in_flight < limit
+                and pos + 6 * in_flight < self.stop_pos - 6
+            ):
+                _enqueue_next()
+
             if done:
+                decode_ms = (t_now - t_decode_start) * 1000.0
+                if write_idx > read_idx:
+                    self.stream.synchronize()
+                    self.d2h_stream.synchronize()
                 tpot_ms = decode_ms / max(emitted_decode, 1)
                 acceptance = total_accepted / max(rounds * 5, 1)
                 if tok_itls_ms:

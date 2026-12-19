@@ -51,6 +51,7 @@ def _discover_runtime_env() -> dict[str, str]:
         env.get("ASCEND_TOOLKIT_HOME", ""),
         bisheng_root,
         "/usr/local/Ascend/cann",
+        *(str(p) for p in sorted(Path("/usr/local/Ascend").glob("cann-*"), reverse=True)),
         "/usr/local/Ascend/ascend-toolkit/latest",
     ]
     cann = next((str(Path(p).resolve()) for p in cann_candidates if p and Path(p, "lib64").is_dir()), "")
