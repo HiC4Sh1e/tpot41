@@ -68,7 +68,11 @@ build_one moe          "${MTE_FLAGS[@]}" "$DIR/moe_host.cpp" "$DIR/moe.asc" "${H
 build_one draft_ffn    "${MTE_FLAGS[@]}" "$DIR/draft_ffn_host.cpp" "$DIR/draft_ffn.asc" "${HCCL_LIBS[@]}" & pids+=($!)
 build_one input        "${MTE_FLAGS[@]}" "$DIR/input_host.cpp" "$DIR/input.asc" "${HCCL_LIBS[@]}" & pids+=($!)
 build_one attn_normal  "$DIR/attn_normal.asc"  "${ACL_LIBS[@]}" & pids+=($!)
-build_one attn_indexed "$DIR/attn_indexed.asc" "${ACL_LIBS[@]}" & pids+=($!)
+indexed_flags=()
+if [[ "${MEGAMLA_DEVICE_CLOCK:-0}" == 1 ]]; then
+    indexed_flags+=(-DMEGAMLA_DEVICE_CLOCK=1)
+fi
+build_one attn_indexed "${indexed_flags[@]}" "$DIR/attn_indexed.asc" "${ACL_LIBS[@]}" & pids+=($!)
 build_one draft_attn   "$DIR/draft_attn.asc"   "${ACL_LIBS[@]}" & pids+=($!)
 build_one epilogue     "$DIR/epilogue.asc"     "${ACL_LIBS[@]}" & pids+=($!)
 build_one hc           "$DIR/hc.asc"           "${ACL_LIBS[@]}" & pids+=($!)

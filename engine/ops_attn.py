@@ -248,6 +248,35 @@ class IndexedAttn:
 
     MXWS_BYTES = 512 * 1024
     MXWS_SA_WOB_OFF = 392 * 1024
+    paired = frozenset()
+    wide = False
+    local_variant = 0
+
+    def prepare_pairs(self, model, reducer):
+        """Collective, called once before capturing experimental graphs."""
+        import torch.distributed as dist
+        from .megamla import SOURCES, pack_partner, validate_config
+        validate_config(model.c)
+        self.fn_pair = self.lib.run_megamla_v3
+        self.fn_pair.argtypes = [*self.fn_hc_comm.argtypes, ctypes.c_uint32]
+        self.fn_pair.restype = ctypes.c_int
+        if reducer._lib.v41_pair_init() != 0:
+            raise RuntimeError("cannot reserve MegaMLA mailbox")
+        dist.barrier()
+        for i in SOURCES:
+            a = model.layers[i].attn
+            a._paired_weights, a._paired_sink = pack_partner(a, self.rank)
+            a._state["paired_q"] = a.ring.new_zeros((12, 16, 512))
+            if not self.rank % 2:
+                # The original graph still owns its buffers. Use a separate
+                # workspace for PV's two residual pairs and the two O groups.
+                st = a._state
+                st["wide"] = dict(mx_ws=st["mx_ws"].repeat(2),
+                                  p_bf16=st["p_bf16"].new_empty((30, 32, 128)),
+                                  part_acc=st["part_acc"].new_empty((30, 32, 512)),
+                                  part_ml=st["part_ml"].new_empty((2, 30, 16)))
+        torch.npu.synchronize()
+        dist.barrier()
 
     def __init__(self, layers: list, reducer: DirectReduce, so_path: str | Path | None = None):
         path = Path(so_path or (_BUILD_DIR / "libattn_indexed.so")).resolve(strict=True)
@@ -374,6 +403,11 @@ class IndexedAttn:
 
     def _build_args(self, attn, x_1x6: torch.Tensor, pos: int, cursor: torch.Tensor, graph_tail: torch.Tensor | None):
         c, w, shared, mxw, st = attn.c, attn.w, attn.shared, attn._mx8, attn._state
+        is_pair = attn.layer in self.paired
+        if is_pair:
+            mxw = attn._paired_weights
+            if self.wide and not self.rank % 2:
+                st = {**st, **st["wide"]}
         source = attn.r if attn.produce else 0
         capacity = c.max_seq_len // attn.r
         bank = attn.kv if source else shared["latent"].as_strided((1, capacity, 512), shared["latent"].stride())
@@ -404,12 +438,12 @@ class IndexedAttn:
             w["compressor.norm.weight"] if source else None,
             w["indexer.wk.weight"] if source else None,
             w["indexer.k_norm.weight"] if source else None,
-            attn.table, bank, keys, attn.ring, w["attn_sink"],
+            attn.table, bank, keys, attn.ring, attn._paired_sink if is_pair else w["attn_sink"],
             mxw["b_wa"], mxw["sb_wa"], mxw["b_wb"], mxw["sb_wb"],
             allowed,
             st["picks"], st["picked"], st["out_f32_16"], st["mx_ws"],
             st["x_raw_16"], st["both_16"], st["new_kv"], st["joint_q_16"],
-            st["q_rot_16"], st["iq_bf16"], st["gain_f32"], st["proj"],
+            st["paired_q"] if is_pair else st["q_rot_16"], st["iq_bf16"], st["gain_f32"], st["proj"],
             st["comp"], st["ik_buf"], st["score_scratch"], st["codes"],
             st["hist_gm"], st["meta_gm"], st["kv_ring"], st["p_buf"],
             st["p_bf16"], st["part_acc"], st["part_ml"], st["down_f32_16"],
@@ -435,7 +469,11 @@ class IndexedAttn:
     ) -> torch.Tensor:
         """Run Indexed Attention without Stage-0 mHC (used on Layer 14 Engram)."""
         source, bank, keys, allowed, attn_ptrs, scalars = self._build_args(attn, x, pos, cursor, graph_tail)
-        rc = self.fn_comm(*attn_ptrs, *scalars, self.rank, *self.win_tuple, self.stream)
+        if self.local_variant or attn.layer in self.paired:
+            rc = self.fn_pair(*([None]*14), *attn_ptrs, *scalars, 0, 0., 0., 0,
+                              self.rank, *self.win_tuple, self.stream, self.local_variant or int(self.wide))
+        else:
+            rc = self.fn_comm(*attn_ptrs, *scalars, self.rank, *self.win_tuple, self.stream)
         if rc != 0:
             raise RuntimeError(f"IndexedAttn.run_standalone failed ({rc})")
         self._finish_shared(attn, source, pos, bank, keys, allowed)
@@ -479,7 +517,10 @@ class IndexedAttn:
         )
         hc_ptrs = tuple(None if t is None else t.data_ptr() for t in hc_tensors)
         hc_scalars = (int(x_is_fp32), float(hc.eps), float(hc.rms_eps), int(hc.rounds))
-        rc = self.fn_hc_comm(*hc_ptrs, *attn_ptrs, *scalars, *hc_scalars, self.rank, *self.win_tuple, self.stream)
+        experimental = self.local_variant or attn.layer in self.paired
+        fn = self.fn_pair if experimental else self.fn_hc_comm
+        extra = (self.local_variant or int(self.wide),) if experimental else ()
+        rc = fn(*hc_ptrs, *attn_ptrs, *scalars, *hc_scalars, self.rank, *self.win_tuple, self.stream, *extra)
         if rc != 0:
             raise RuntimeError(f"IndexedAttn.run_fused_hc failed ({rc})")
         self._finish_shared(attn, source, pos, bank, keys, allowed)

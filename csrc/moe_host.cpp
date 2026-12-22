@@ -1,4 +1,5 @@
 #include <stdint.h>
+#include "megamla_layout.h"
 
 #ifndef V41_MTE_BLOCKS
 #define V41_MTE_BLOCKS 16
@@ -87,6 +88,7 @@ struct Context {
     void* stream = nullptr;
     uint64_t min_window_bytes = 0;
     bool has_all64 = false;
+    bool paired = false;
     int mode = 0; // 0 = fast64 FP32, 1 = exact64 RS7_AG1 7-slot BF16, 2 = fast64 BF16-wire
 };
 Context ctx;
@@ -141,6 +143,13 @@ int checkFlags64(uint32_t base_words, const char* tag) {
 
 int checkStream() {
     CHECK(aclrtSynchronizeStream(ctx.stream));
+    if (ctx.paired) {
+        uint32_t state[megamla::kLanes * 8];
+        auto ptr = static_cast<uint8_t*>(ctx.windows[ctx.rank]) + megamla::kBase;
+        CHECK(aclrtMemcpy(state, sizeof(state), ptr, sizeof(state), ACL_MEMCPY_DEVICE_TO_HOST));
+        for (unsigned i = 0; i < megamla::kLanes; ++i)
+            if (state[8*i+1]) return report("MegaMLA pair transfer", -12);
+    }
     uint32_t flags[kFlags];
     CHECK(aclrtMemcpy(flags, sizeof(flags), ctx.windows[ctx.rank], sizeof(flags),
                       ACL_MEMCPY_DEVICE_TO_HOST));
@@ -304,6 +313,18 @@ extern "C" int project_ffn_tp8_bf16(void** ptr, unsigned rows, unsigned rank,
 extern "C" int v41_check() {
     std::lock_guard<std::mutex> guard(lock);
     return ctx.comm ? checkStream() : -6;
+}
+
+extern "C" int v41_pair_init() {
+    std::lock_guard<std::mutex> guard(lock);
+    if (!ctx.comm || ctx.min_window_bytes < megamla::kBase + megamla::kBytes) return -12;
+    if (!ctx.paired) {
+        auto ptr = static_cast<uint8_t*>(ctx.windows[ctx.rank]) + megamla::kBase;
+        CHECK(aclrtMemsetAsync(ptr, megamla::kBytes, 0, megamla::kBytes, ctx.stream));
+        CHECK(aclrtSynchronizeStream(ctx.stream));
+        ctx.paired = true;
+    }
+    return 0;
 }
 
 extern "C" int v41_windows(void** out_ptrs, uint32_t* out_rank) {
