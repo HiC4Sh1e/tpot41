@@ -9,7 +9,14 @@
   <a href="README.md">English</a> | <a href="README_zh.md">简体中文</a>
 </p>
 
-**Sub-millisecond (`0.69 ms` TPOT) single-stream inference engine for DeepSeek-V4.1 on a single 8× Ascend 950DT (`dav-3510`) node — executing a full 3-layer draft + 40-layer target speculative step (`94` native kernels, `0` HCCL kernels) in `4.02 ms` (`3.89 ms` min) and streaming up to `1,453 tokens/s` on a single stream.**
+**Sub-millisecond (`0.65 ms` TPOT) single-stream inference engine for DeepSeek-V4.1 on a single 8× Ascend 950DT (`dav-3510`) node — executing a full 3-layer draft + 40-layer target speculative step (`92` native kernels, `0` HCCL kernels) in `3.81 ms` (`3.67 ms` min) and streaming up to `1,531 tokens/s` on a single stream.**
+
+| Scenario (Prefill / Decode) | Workload | TPOT (Throughput) | Pure Graph P50 (Min) | Speculative Step (`τ` tok/step) |
+| :--- | :--- | :---: | :---: | :---: |
+| **6K / 1K** (`6,144` / `1,000` tok) | High-Acceptance / Low-Entropy Continuation | **`0.670 ms`** (`1,492 tok/s`) | **`3.808 ms`** (`3.667 ms`) | `K = 5` → `T = 6` (**`τ = 5.75`**) |
+| **6K / 1K** (`6,144` / `1,000` tok) | General Open-Ended Generation | **`1.193 ms`** (`838 tok/s`) | **`3.808 ms`** (`3.667 ms`) | `K = 5` → `T = 6` (**`τ = 3.33`**) |
+| **16K / 1K** (`16,384` / `1,000` tok) | High-Acceptance / Low-Entropy Continuation | **`0.653 ms`** (`1,531 tok/s`) | **`3.822 ms`** (`3.767 ms`) | `K = 5` → `T = 6` (**`τ = 5.88`**) |
+| **16K / 1K** (`16,384` / `1,000` tok) | General Open-Ended Generation | **`1.352 ms`** (`740 tok/s`) | **`3.822 ms`** (`3.767 ms`) | `K = 5` → `T = 6` (**`τ = 2.98`**) |
 
 <p align="center">
   <img src="assets/showcase.gif" alt="TPOT41 Real-Time Token Streaming Showcase" width="100%">
@@ -19,10 +26,10 @@
 
 ## Key Highlights
 
-- **Sub-Millisecond Single-Stream Decode (Down to `0.688 ms` TPOT · `4.02 ms` Full-Graph Step)**:
+- **Sub-Millisecond Single-Stream Decode (Down to `0.653 ms` TPOT · `3.81 ms` Full-Graph Step)**:
   - Purpose-built to push single-stream (`BS=1`, `TP8`) interactive decode latency to the silicon limit on 8× Ascend 950DT (`dav-3510`), with **100% native Ascend C (`0` Triton, `0` standalone HCCL kernels)**.
-  - Executes an entire 3-layer draft + 40-layer target verification step (`94` device kernels) in **`4.016–4.028 ms` P50 (`3.891 ms` min)**, achieving **`0.688 ms/token` TPOT (`1,453 tok/s`, `0.675 ms` P50 ITL)** at 16K context and **`0.706 ms/token` TPOT (`1,416 tok/s`, `0.677 ms` P50 ITL)** at 6K context.
-- **DSpark 5-Token Speculative Decoding in One Permanent `94`-Kernel `NPUGraph`**:
+  - Executes an entire 3-layer draft + 40-layer target verification step (`92` device kernels) in **`3.808–3.822 ms` P50 (`3.667 ms` min)**, achieving **`0.653 ms/token` TPOT (`1,531 tok/s`, `0.640 ms` P50 ITL)** at 16K context and **`0.670 ms/token` TPOT (`1,492 tok/s`, `0.643 ms` P50 ITL)** at 6K context.
+- **DSpark 5-Token Speculative Decoding in One Permanent `92`-Kernel `NPUGraph`**:
   - Captures the 3-stage MTP draft pass (`K=5` tokens drafted in parallel), 40-layer target verification (`T=6` tokens verified in parallel), transactional KV/3-gram rollback/commit, and dynamic draft KV seeding into one static `NPUGraph` driven by a 2-slot async D2H lookahead pipeline (`0 µs` host orchestration bubble between steps).
 - **PD-Integrated with Full `512K` Pre-Reserved KV Cache**:
   - Prefill and speculative decode share the same 8-card weights in place with zero weight movement across turns.
@@ -38,7 +45,7 @@ Unlike general-purpose serving stacks built on Python/Triton operator graphs and
 
 1. **ICache-Bounded Sub-Layer Megakernel Decomposition (`2` Kernels/Layer)**:
    - Conventional frameworks launch 600+ fine-grained kernels per step (dispatch-bound), whereas naive full-layer monolithic megakernels overflow the MIX tile's `32 KiB` L1 Instruction Cache — specifically the **`16 KiB` per-sub-AIV shared ICache working-set cliff** under `__mix__(1, 2)` — triggering a `>3×` instruction-fetch stall.
-   - TPOT41 cuts each decoder layer at the hardware-optimal boundary: **(1) Fused Stage-0 mHC + MXFP8 Normal/Indexed MLA** and **(2) Fused Stage-1 Dual-BF16/AIV mHC + Pure TP8 MXFP4 Mega-MoE** (`2` kernels/layer across 38 layers, `3` on 2 Engram layers), keeping every hot AIV loop strictly `< 15–16 KiB` inside a permanent `94`-kernel `NPUGraph`.
+   - TPOT41 cuts each decoder layer at the hardware-optimal boundary: **(1) Fused Stage-0 mHC + MXFP8 Normal/Indexed MLA** (with Layer-14 Engram fused directly into Indexed MLA Stage 0) and **(2) Fused Stage-1 Dual-BF16/AIV mHC + Gate-First Decoupled Pure TP8 MXFP4 Mega-MoE** (`2` kernels/layer across 39 layers, `3` on Layer 1), keeping every hot AIV loop strictly `< 15–16 KiB` inside a permanent `92`-kernel `NPUGraph`.
 2. **Zero-HCCL Compute-Fused `1-RTT` `UB_MEM` Collectives**:
    - All cross-rank AllReduce and AllGather operations are fused directly inside the producer compute kernels over registered HCCL symmetric `UB_MEM` windows (`0` standalone collective launches).
    - Split-N `WO_B` and MoE `W2` compute waves overlap directly with **single-round-trip (`1-RTT`) BF16-wire remote pulls** scheduled in a ring-staggered `(rank + 1 + k) & 7` order that eliminates 8-way HCCS receiver incast.
@@ -64,7 +71,7 @@ Unlike general-purpose serving stacks built on Python/Triton operator graphs and
 | **Draft Model (`DSpark`)** | **3 MTP layers** (`dim = 5120`, 4-stream mHC), conditioned on target hidden states tapped from **Layers `[37, 38, 39]`** |
 | **Draft Attention & MoE** | Sliding-Window MLA (`window = 128`, `64` heads, MXFP8) + Pure TP8 MXFP4 MoE (**`128` routed experts, Top-`3` active + `1` shared**) |
 | **Target Verifier (`T = 6`)** | **40 layers** (`32` Normal Sliding-Window MLA + `8` Top-`512` Indexed Latent MLA + `2` 4-gram Engram layers), **`384` routed experts (Top-`8` active + `1` shared, uniform `288` channels/rank)** |
-| **Static `NPUGraph` Budget** | **94 native kernels / step** (`38` layers × `2` kernels + `2` Engram layers × `3` kernels + `3` draft stages × `2` kernels + `6` sharded-embed/input/journal/tail/epilogue/seed kernels; **`0` external HCCL kernels**) |
+| **Static `NPUGraph` Budget** | **92 native kernels / step** (`39` layers × `2` kernels + `1` Engram layer × `3` kernels + `3` draft stages × `2` kernels + `5` fused journal+embed/input/tail/epilogue/seed kernels; **`0` external HCCL kernels**) |
 
 ---
 
@@ -72,26 +79,26 @@ Unlike general-purpose serving stacks built on Python/Triton operator graphs and
 
 To evaluate speculative inference rigorously, **TPOT41** explicitly separates **Total Per-Step Operator Execution Time (`T_step`)** from **Amortized Per-Token Decode Latency (`TPOT`)**:
 
-- **Total Per-Step Operator Execution Time (`T_step`)**: Wall time for all 8 NPUs to execute one complete `94`-kernel `NPUGraph` replay (`3`-layer `DSpark` draft + `40`-layer `DeepSeek-V4.1` target verification + all inline `1-RTT` MTE collectives + device commit/seed). `T_step` reflects pure hardware & kernel execution efficiency (`~4.02 ms` pure device P50) and remains nearly constant regardless of text entropy.
+- **Total Per-Step Operator Execution Time (`T_step`)**: Wall time for all 8 NPUs to execute one complete `92`-kernel `NPUGraph` replay (`3`-layer `DSpark` draft + `40`-layer `DeepSeek-V4.1` target verification + all inline `1-RTT` MTE collectives + device commit/seed). `T_step` reflects pure hardware & kernel execution efficiency (`~3.81 ms` pure device P50) and remains nearly constant regardless of text entropy.
 - **Amortized Per-Token Latency (`TPOT` & `ITL`)**: End-to-end decode wall time divided by total generated tokens (`TPOT = T_decode / N_tokens ≈ T_step / τ`, where `τ in [1, 6]` is the mean committed tokens per step).
 
-### 1. Per-Step `94`-Kernel `NPUGraph` Operator Execution Time (`T_step`)
+### 1. Per-Step `92`-Kernel `NPUGraph` Operator Execution Time (`T_step`)
 
 | Context Length (512K KV Cache Pre-Reserved) | Pure Device `NPUGraph` Step (`min / P50 / P95`) | Streaming End-to-End Step `P50` (incl. Async D2H) | HBM Footprint / Card |
 | :--- | :--- | :--- | :--- |
-| **6K Prefilled Prefix (`6,144` tokens)** | **`3.891 ms` / `4.016 ms` / `4.062 ms`** | **`4.061 ms` – `4.165 ms`** | **`67.8 / 91.8 GiB`** (`1.57 GiB` KV) |
-| **16K Prefilled Prefix (`16,384` tokens)** | **`3.989 ms` / `4.028 ms` / `4.079 ms`** | **`4.048 ms` – `4.218 ms`** | **`67.8 / 91.8 GiB`** (`1.57 GiB` KV) |
+| **6K Prefilled Prefix (`6,144` tokens)** | **`3.667 ms` / `3.808 ms` / `3.865 ms`** | **`3.855 ms` – `3.981 ms`** | **`67.8 / 91.8 GiB`** (`1.57 GiB` KV) |
+| **16K Prefilled Prefix (`16,384` tokens)** | **`3.767 ms` / `3.822 ms` / `3.876 ms`** | **`3.840 ms` – `4.023 ms`** | **`67.8 / 91.8 GiB`** (`1.57 GiB` KV) |
 
 ### 2. End-to-End `TPOT` & `ITL` Across 1,000 Continuously Decoded Tokens
 
 | Workload & Prefilled Context (`1,000` Decoded Tokens) | Step `P50` (`T_step`) | Draft Accept Rate (`τ` tok/step) | End-to-End `TPOT` (Throughput) | Inter-Token Latency `ITL` (`P50 / P95`) |
 | :--- | :---: | :---: | :---: | :---: |
-| **Structured / Low-Entropy Continuation (`16K` Prefix)** | `4.028 ms` | `97.8%` (`5.88`) | **`0.688 ms/tok` (`1,453 tok/s`)** | **`0.675 ms` / `0.682 ms`** |
-| **Structured / Low-Entropy Continuation (`6K` Prefix)** | `4.016 ms` | `95.1%` (`5.75`) | **`0.706 ms/tok` (`1,416 tok/s`)** | **`0.677 ms` / `0.686 ms`** |
-| **Open-Ended Technical Prose & Code (`6K` Prefix)** | `4.165 ms` | `47.9%` (`3.39`) | **`1.229 ms/tok` (`814 tok/s`)** | **`1.011 ms` / `4.093 ms`** |
-| **Open-Ended Technical Prose & Code (`16K` Prefix)** | `4.218 ms` | `37.2%` (`2.86`) | **`1.476 ms/tok` (`677 tok/s`)** | **`1.061 ms` / `4.215 ms`** |
+| **High-Acceptance / Low-Entropy Continuation (`16K` Prefix)** | `3.822 ms` | `97.8%` (`5.88`) | **`0.653 ms/tok` (`1,531 tok/s`)** | **`0.640 ms` / `0.650 ms`** |
+| **High-Acceptance / Low-Entropy Continuation (`6K` Prefix)** | `3.808 ms` | `95.1%` (`5.75`) | **`0.670 ms/tok` (`1,492 tok/s`)** | **`0.643 ms` / `0.653 ms`** |
+| **General Open-Ended Generation (`6K` Prefix, Technical Prose & Code)** | `3.981 ms` | `46.7%` (`3.33`) | **`1.193 ms/tok` (`838 tok/s`)** | **`0.804 ms` / `3.908 ms`** |
+| **General Open-Ended Generation (`16K` Prefix, Technical Prose & Code)** | `4.023 ms` | `39.6%` (`2.98`) | **`1.352 ms/tok` (`740 tok/s`)** | **`1.010 ms` / `3.992 ms`** |
 
-> **Why is `16K` slightly faster than `6K` in the low-entropy row (`0.688 ms` vs. `0.706 ms`)?** On pure hardware step time (`T_step`, Table 1), `6K` is indeed slightly faster (`4.016 ms` vs. `4.028 ms`, `+0.3%`), as 32 of 40 layers use fixed `window=128` sliding-window MLA and only 8 layers scan compressed lightning-index keys. In the `16K` structured continuation test, however, the longer context converged to a slightly higher draft acceptance (`97.8%` / `5.88 tok/step` vs. `95.1%` / `5.75 tok/step`, `+2.4%`), so `TPOT = T_step / τ` amortizes slightly lower.
+> **Why is `16K` slightly faster than `6K` in the low-entropy row (`0.653 ms` vs. `0.670 ms`)?** On pure hardware step time (`T_step`, Table 1), `6K` is indeed slightly faster (`3.808 ms` vs. `3.822 ms`, `+0.4%`), as 32 of 40 layers use fixed `window=128` sliding-window MLA and only 8 layers scan compressed lightning-index keys. In the `16K` structured continuation test, however, the longer context converged to a slightly higher draft acceptance (`97.8%` / `5.88 tok/step` vs. `95.1%` / `5.75 tok/step`, `+2.4%`), so `TPOT = T_step / τ` amortizes slightly lower.
 
 ---
 
@@ -123,7 +130,7 @@ nc 127.0.0.1 18888
 At the end of every response, live `TTFT`, `TPOT`, `ITL`, per-step `NPUGraph` `P50`, and speculative acceptance telemetry is displayed automatically:
 
 ```text
-[TTFT: 40.7 ms (16384 tok) | Decode: 1000 tok / 170 rounds in 688.08 ms (1453 tok/s) | TPOT: 0.688 ms/tok | ITL: avg 0.688 ms, P50 0.675 ms, P95 0.682 ms (step P50 4.03 ms) | Accept: 97.8%]
+[TTFT: 40.7 ms (16384 tok) | Decode: 1000 tok / 170 rounds in 653.26 ms (1531 tok/s) | TPOT: 0.653 ms/tok | ITL: avg 0.653 ms, P50 0.640 ms, P95 0.650 ms (step P50 3.84 ms) | Accept: 97.8%]
 ```
 
 ---
@@ -163,7 +170,7 @@ tpot41/
 │   ├── logo_dark.png     # Project logo (GitHub Dark Mode, transparent 2x Retina)
 │   └── showcase.gif      # 1.0x real-time (50 fps) netcat token-streaming capture
 ├── engine/
-│   ├── backbone.py       # PD-integrated DeepSeek-V4.1 + DSpark + permanent 94-kernel NPUGraph
+│   ├── backbone.py       # PD-integrated DeepSeek-V4.1 + DSpark + permanent 92-kernel NPUGraph
 │   ├── checkpoint.py     # Zero-copy safetensors TP8 weight loader
 │   ├── comm.py           # 8-rank HCCL UB_MEM MTE window domain & sharded embedding
 │   ├── ops_attn.py       # Fused Stage-0 mHC + MXFP8 Normal / Indexed / Draft Attention
