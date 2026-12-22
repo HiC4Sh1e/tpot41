@@ -764,9 +764,9 @@ class TPOTEngine:
         self.base_draft_rings = [s.ring.clone() for s in self.draft.stages]
         self.base_history = self.model.hash.history.clone()
 
-        # Capture permanent 94-kernel speculative NPUGraph covering [1024 .. stop_pos)
+        # Capture permanent 92-kernel speculative NPUGraph covering [1024 .. stop_pos)
         if self.rank == 0:
-            print("[TPOT41] Capturing permanent 94-kernel speculative NPUGraph ...", flush=True)
+            print("[TPOT41] Capturing permanent 92-kernel speculative NPUGraph ...", flush=True)
         self._init_spec_graph()
         torch.npu.synchronize()
         dist.barrier()
@@ -857,22 +857,21 @@ class TPOTEngine:
             self.g_tails.zero_()
 
     def _graph_step_body(self) -> None:
-        # 1. Backup uncommitted ring/bank/3-gram slots & slice 5-row Draft RoPE window
-        self.spec_ops.graph_journal_backup(
+        # 1. Fused journal backup + 5-row Draft RoPE slice + owner-routed DSpark ShardedEmbed (8 fused kernels total)
+        dh = self.comm_ops.journal_and_sharded_embed(
+            self.g_draft_ids,
+            self.model.embed,
             self.journal,
             self.model.hash.history,
-            self.g_dummy,
             self.g_cursor,
-            self.g_keep,
             self.draft.table,
             self.g_window,
-            self.g_tails,
+            T=int(self.g_dummy.size(1)),
             start_pos=self.start_pos,
             stop=self.stop_pos,
+            repeat=4,
+            out=self.g_draft_h,
         )
-
-        # 2. DSpark Draft Propose (5 tokens, 7 fused native kernels total — zero PyTorch copy/clone ops!)
-        dh = self.comm_ops.sharded_embed(self.g_draft_ids, self.model.embed, repeat=4, out=self.g_draft_h)
         dpre = self.g_draft_pre
         dpending = None
         for s_idx in range(3):
@@ -886,7 +885,7 @@ class TPOTEngine:
             self.g_token, self.g_proposed, self.g_block,
         )
 
-        # 3. Target 40-Layer Speculative Verification (T=6, 83 kernels total)
+        # 2. Target 40-Layer Speculative Verification (T=6, 82 kernels total)
         projections, h, pre = self.input_engram(self.g_block)
         pending = None
         pair_inputs: list[torch.Tensor | None] = [None, None, None]
@@ -895,17 +894,20 @@ class TPOTEngine:
             a = layer.attn
             if layer.engram is not None:
                 kv = projections[0 if i == 1 else 1]
-                h, y, pre, post, comb = self.hc_boundary.prepare_after_engram(
-                    layer.a, h, pending, pre, layer.engram, kv
-                )
-                y_1x6 = y.view(1, 6, 5120)
+                assert pending is not None
                 if i == 14:
-                    pair_inputs[2] = y_1x6
-                    attn_out = self.indexed_attn.run_standalone(
-                        a, y_1x6, self.start_pos, self.g_cursor, self.g_tails[2]
+                    h, y_1x6, attn_out, pre, post, comb = self.indexed_attn.run_fused_hc_engram(
+                        layer.a, a, h, pre, pending, layer.engram, kv,
+                        self.start_pos, self.g_cursor, self.g_tails[2],
                     )
+                    pair_inputs[2] = y_1x6
                 else:
-                    attn_out = self.normal_attn.run_standalone(a, y_1x6, self.start_pos, self.g_cursor)
+                    h, y, pre, post, comb = self.hc_boundary.prepare_after_engram(
+                        layer.a, h, pending, pre, layer.engram, kv
+                    )
+                    attn_out = self.normal_attn.run_standalone(
+                        a, y.view(1, 6, 5120), self.start_pos, self.g_cursor
+                    )
             elif a.rank_indices:
                 tail_slot = self.g_tails[0] if i == 2 else (self.g_tails[1] if i == 8 else None)
                 h, y_1x6, attn_out, pre, post, comb = self.indexed_attn.run_fused_hc(

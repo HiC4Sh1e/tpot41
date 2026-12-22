@@ -124,6 +124,14 @@ class CommOps:
             "ag_comm_sharded_embed_rep_bf16",
             _PTR, _PTR, _PTR, u32, u32, u32, u32, u32, ct.POINTER(_PTR), _PTR,
         )
+        self._journal_embed_fn = _fn(
+            self.lib,
+            "ag_comm_journal_and_sharded_embed_rep_bf16",
+            *([_PTR] * 11),
+            *([u32] * 9),
+            ct.POINTER(_PTR),
+            _PTR,
+        )
 
     def sharded_embed(
         self,
@@ -153,4 +161,54 @@ class CommOps:
         )
         if rc != 0:
             raise RuntimeError(f"ag_comm_sharded_embed_rep_bf16 failed ({rc})")
+        return out
+
+    def journal_and_sharded_embed(
+        self,
+        ids: torch.Tensor,
+        shard_embed: torch.Tensor,
+        journal,
+        history: torch.Tensor,
+        cursor: torch.Tensor,
+        rope_table: torch.Tensor,
+        rope_window: torch.Tensor,
+        *,
+        T: int = 6,
+        start_pos: int,
+        stop: int,
+        repeat: int = 4,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        ids_c = ids.contiguous()
+        rows_per_rank, dim = shard_embed.shape
+        if out is None:
+            shape = (*ids_c.shape, dim) if repeat == 1 else (ids_c.numel(), 1, repeat, dim)
+            out = shard_embed.new_empty(shape)
+        stream = int(torch.npu.current_stream(ids_c.device).npu_stream)
+        rc = self._journal_embed_fn(
+            out.data_ptr(),
+            ids_c.data_ptr(),
+            shard_embed.data_ptr(),
+            journal.rings.data_ptr(),
+            journal.bank.data_ptr(),
+            journal.log.data_ptr(),
+            history.data_ptr(),
+            journal.history.data_ptr(),
+            cursor.data_ptr(),
+            rope_table.data_ptr(),
+            rope_window.data_ptr(),
+            int(ids_c.numel()),
+            int(rows_per_rank),
+            int(dim),
+            int(repeat),
+            int(T),
+            int(journal.cap),
+            int(start_pos),
+            int(stop),
+            int(self.rank),
+            self.win,
+            stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"ag_comm_journal_and_sharded_embed_rep_bf16 failed ({rc})")
         return out
