@@ -463,7 +463,10 @@ class Attention:
             dot = torch.bmm(q[:, 0], keys.transpose(1, 2))
             scores = dot.relu_().mul_(gain[:, 0, :, None]).sum(1, keepdim=True)
             return _rank_topk(scores, c.index_topk, stable)[1].sort(-1).values
-        rows = max(1, min(t, (1 << 23) // (b * h * width)))
+        # Group more queries for long offline prefix builds. Keep the original
+        # budget for normal serving and for short or single-token chunks.
+        budget = (1 << 26) if t == 128 and getattr(c, "bulk_prefix", False) else (1 << 23)
+        rows = max(1, min(t, budget // (b * h * width)))
         limits = torch.arange(pos + 1, pos + t + 1, device=x.device).view(1, t, 1) // self.r
         ids = torch.arange(width, device=x.device)
         chosen, candidates = [], []
@@ -500,6 +503,7 @@ class Attention:
         if self.rank_indices:
             picks = None if width <= self.c.index_topk else self._select(x, index_q, pos, self.shared["keys"])
             self.shared["picks"] = picks
+            self.shared.pop("prefix_chunks", None)
             self.shared.pop("spec_kv", None)
             if t == 1:
                 self.shared["decode_kv"] = (
@@ -550,10 +554,18 @@ class Attention:
                             b, -1, -1
                         )
                     else:
-                        sel = picks[:, lo:hi]
-                        invalid = sel < 0
-                        idx = sel.clamp_min(0).flatten(1)[:, :, None].expand(-1, -1, c.head_dim)
-                        comp = memory.gather(1, idx).view(b, hi - lo, -1, c.head_dim)
+                        # Unchanged picks and latent until the next index layer.
+                        # Keep per-layer window KV and attention outputs private.
+                        cached = self.shared.setdefault("prefix_chunks", {}) if getattr(c, "bulk_prefix", False) else None
+                        if cached is not None and lo in cached:
+                            comp, invalid = cached[lo]
+                        else:
+                            sel = picks[:, lo:hi]
+                            invalid = sel < 0
+                            idx = sel.clamp_min(0).flatten(1)[:, :, None].expand(-1, -1, c.head_dim)
+                            comp = memory.gather(1, idx).view(b, hi - lo, -1, c.head_dim)
+                            if cached is not None:
+                                cached[lo] = comp, invalid
                     bad = F.pad(invalid, (bank.size(2), 0), value=False) if bad is None else torch.cat((bad, invalid), 2)
                     bank = torch.cat((bank, comp), dim=2)
                 outputs.append(_attend(q_rot[:, lo:hi], bank, bad, sink))

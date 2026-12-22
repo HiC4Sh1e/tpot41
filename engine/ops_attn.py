@@ -303,7 +303,11 @@ class IndexedAttn:
         shared_score_scratch = torch.empty((32, 2, 192, 64), device=dev, dtype=torch.float32)
         shared_codes = torch.empty((6, max_codes_pad), device=dev, dtype=torch.int32)
         shared_hist_gm = torch.empty((6, 10, 544), device=dev, dtype=torch.int32)
-        shared_meta_gm = torch.empty((6, 66048), device=dev, dtype=torch.int32)
+        if max_seq > 526336:
+            raise ValueError("indexed attention supports at most 512K + 2048 positions")
+        if not hasattr(self.lib, "indexed_meta_stride") or self.lib.indexed_meta_stride() != 66560:
+            raise RuntimeError("incompatible indexed metadata stride, rebuild with bash csrc/build.sh")
+        shared_meta_gm = torch.empty((6, self.lib.indexed_meta_stride()), device=dev, dtype=torch.int32)
         shared_allowed = torch.empty((6, max_codes_pad // 8), device=dev, dtype=torch.int32)
 
         for dec_layer in layers:

@@ -90,3 +90,11 @@ python3 src/bench/compare_megamla.py comparisons.csv "$first" "$second"
 ```
 
 比较表按成对耗时计算相对 TP8 和 V2 的差值，负值为加速。正序、反序与区间分别列出。此为性能试验。未实现跨卡故障恢复、动态回退，未验证完整 logits 或生成质量。
+
+## 短序列候选和长上下文容量
+
+`MODES=bracket,splitprobe` 允许测试 Top-512 直方图预探测。两者均为显式实验项。短输入上的初始测量没有支持替换纯 TP8。
+
+完整保留 524288 个用户 token 还需预留 1024 个系统 token 和解码空间。先用 `bash csrc/build.sh` 重新编译，再在每个 HCCL rank 创建 `TPOTEngine(model_dir, max_seq_len=526336)`。该版本检查 MX8 索引元数据步长。使用默认 `generate_stream` 时显式设置 `max_new_tokens` 不超过 1000，避免触发输入截断。使用固定轮数的图回放时，最多预留 169 个六行验证轮。此容量用于 MX8 路径。
+
+离线构建长前缀时可临时设置 `engine.cfg.bulk_prefix = True`，它扩大 128 行预填的打分分块，并在共享索引的层间复用同一批已经选出的压缩 KV。该选项增加工作区，默认关闭。建议在同一位置对照原始路径的窗口、压缩 KV、草稿状态和首 token。完整多批次入口见 [HybridInfer](https://github.com/HiC4Sh1e/HybridInfer)。
