@@ -109,7 +109,7 @@ __aicore__ inline void exchange_rows(__gm__ uint32_t** wins, unsigned rank,
 }
 } // namespace megamla
 
-template<bool LI, bool Wide = false, int LocalSource = -1, bool RowSplit = false>
+template<bool LI, bool Wide = false, int LocalSource = -1, bool RowSplit = false, bool Bracket = false>
 __global__ __mix__(1, 2) __schedmode__(1) void megamla_pair(
         __gm__ uint8_t* h_u8, __gm__ float* pre_in_gm, __gm__ uint8_t* fn_dual_u8,
         __gm__ uint8_t* x_ffn_u8, __gm__ float* post_in_gm, __gm__ float* comb_in_gm,
@@ -180,12 +180,12 @@ __global__ __mix__(1, 2) __schedmode__(1) void megamla_pair(
         constexpr unsigned src = LocalSource;
         const unsigned group = RowSplit ? megamla::row_pair(rank) : 0u;
         const bool k0 = src == 0u || pos / (src == 2u ? 2u : 1u) >= 2048u;
-        ag_index_score_body<LocalSource, true, RowSplit>(
+        ag_index_score_body<LocalSource, !Bracket || RowSplit, RowSplit>(
             iq_bf16_u8, keys_u8, gain_f32, allowed, score_scratch, codes, pos,
             src, pad, full_tiles, k0, group);
         ag_rendezvous();
         ML_MARK(3);
-        ag_blocks_select_mx8_overlap_body<LocalSource, 0, false, RowSplit>(
+        ag_blocks_select_mx8_overlap_body<LocalSource, 0, false, RowSplit, Bracket>(
             codes, allowed, picks, hist_gm, meta_gm, pos, src, pad,
             ring_u8, new_kv_u8, kv_ring_u8, mx_ws, b_jq, sb_jq, joint_q_16,
             table, q_rot16_u8, b_wa, sb_wa, b_wb, sb_wb, true, false, group);
@@ -361,7 +361,17 @@ extern "C" int run_megamla_v3(
             p0, p1, p2, p3, \
             p4, p5, p6, p7);
     if (variant >= 2u) {
-        if (variant > 3u) return -2;
+        if (variant > 5u) return -2;
+        if (variant >= 4u) {
+            if (source == 1u) { ML_LAUNCH(false, false, 1, false, true) }
+            else if (source == 2u) {
+                if (variant == 5u) { ML_LAUNCH(false, false, 2, true, true) }
+                else { ML_LAUNCH(false, false, 2, false, true) }
+            } else {
+                if (variant == 5u) { ML_LAUNCH(false, false, 0, true, true) }
+                else { ML_LAUNCH(false, false, 0, false, true) }
+            }
+        } else
         // Keep L20 replicated: its per-row candidates live until L36.
         if (source == 1u) { ML_LAUNCH(false, false, 1) }
         else if (source == 2u) {

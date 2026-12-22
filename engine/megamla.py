@@ -8,7 +8,7 @@ PLANS = {"tp8": (), "l2": (2,), "c2": C2, "late": LATE, "pair": SOURCES,
          "l2wide": (2,), "wide": SOURCES}
 WIDE = frozenset(("l2wide", "wide"))
 # V3 variants use the original local head layout on all eight ranks.
-LOCAL_VARIANTS = {"resident": 2, "rows": 3}
+LOCAL_VARIANTS = {"resident": 2, "rows": 3, "bracket": 4, "splitprobe": 5}
 
 @dataclass(frozen=True)
 class Layer:
