@@ -78,7 +78,7 @@ build_one epilogue     "$DIR/epilogue.asc"     "${ACL_LIBS[@]}" & pids+=($!)
 build_one hc           "$DIR/hc.asc"           "${ACL_LIBS[@]}" & pids+=($!)
 build_one spec         "$DIR/spec.asc"         "${ACL_LIBS[@]}" & pids+=($!)
 build_one vocab        "$DIR/vocab.asc"        "${ACL_LIBS[@]}" & pids+=($!)
-build_one comm         "$DIR/comm.asc"         "${ACL_LIBS[@]}" & pids+=($!)
+build_one comm         "${indexed_flags[@]}" "$DIR/comm.asc" "${ACL_LIBS[@]}" & pids+=($!)
 
 rc=0
 for p in "${pids[@]}"; do

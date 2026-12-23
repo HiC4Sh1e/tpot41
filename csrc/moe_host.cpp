@@ -78,6 +78,9 @@ extern "C" int mega_tp8_launch_comm_exact(void** ptr, unsigned rows, unsigned ra
 extern "C" int mega_tp8_launch_comm_bf16(void** ptr, unsigned rows, unsigned rank,
                                          float temp, float scale, float eps, float rms,
                                          void** windows, aclrtStream stream);
+extern "C" int mega_tp8_launch_batch_bf16(void** ptr, unsigned batch, unsigned rank,
+                                          float temp, float scale, float eps, float rms,
+                                          void** windows, aclrtStream stream);
 
 namespace {
 std::mutex lock;
@@ -269,17 +272,19 @@ extern "C" int v41_run(void* fp32, size_t count, void* stream) {
 
 static int dispatch_project_ffn(void** ptr, unsigned rows, unsigned rank,
                                 float temp, float scale, float eps, float rms,
-                                aclrtStream stream, int mode) {
+                                aclrtStream stream, int mode, unsigned batch = 1u) {
     if (!ctx.comm) return report("not initialized", -6);
     if (rank != ctx.rank) return report("rank mismatch", -7);
     if (!ptr || !ptr[23]) return report("null out", -8);
     if (!ctx.has_all64) return report("HCCL window < 2.54 MiB for 64-lane mega_tp8_tp8", -12);
     const auto first = reinterpret_cast<uintptr_t>(ptr[23]);
     const auto base = reinterpret_cast<uintptr_t>(ctx.windows[ctx.rank]);
-    if (first < base + kEndBytesAll64 && base < first + size_t(rows) * kRow * sizeof(float))
+    if (first < base + kEndBytesAll64 && base < first + size_t(rows) * batch * kRow * sizeof(float))
         return report("window alias", -8);
     ctx.stream = stream;
-    if (mode == 1) {
+    if (batch > 1u) {
+        CHECK(mega_tp8_launch_batch_bf16(ptr, batch, rank, temp, scale, eps, rms, ctx.windows, stream));
+    } else if (mode == 1) {
         CHECK(mega_tp8_launch_comm_exact(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
     } else if (mode == 2) {
         CHECK(mega_tp8_launch_comm_bf16(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
@@ -308,6 +313,14 @@ extern "C" int project_ffn_tp8_bf16(void** ptr, unsigned rows, unsigned rank,
                                     aclrtStream stream) {
     std::lock_guard<std::mutex> guard(lock);
     return dispatch_project_ffn(ptr, rows, rank, temp, scale, eps, rms, stream, 2);
+}
+
+extern "C" int project_ffn_tp8_batch_bf16(void** ptr, unsigned batch, unsigned rank,
+                                          float temp, float scale, float eps, float rms,
+                                          aclrtStream stream) {
+    if (batch != 2u && batch != 4u && batch != 8u) return report("invalid target batch", -7);
+    std::lock_guard<std::mutex> guard(lock);
+    return dispatch_project_ffn(ptr, 6u, rank, temp, scale, eps, rms, stream, 2, batch);
 }
 
 extern "C" int v41_check() {

@@ -109,7 +109,8 @@ __aicore__ inline void exchange_rows(__gm__ uint32_t** wins, unsigned rank,
 }
 } // namespace megamla
 
-template<bool LI, bool Wide = false, int LocalSource = -1, bool RowSplit = false, bool Bracket = false>
+template<bool LI, bool Wide = false, int LocalSource = -1, bool RowSplit = false, bool Bracket = false,
+         int Short = 0>
 __global__ __mix__(1, 2) __schedmode__(1) void megamla_pair(
         __gm__ uint8_t* h_u8, __gm__ float* pre_in_gm, __gm__ uint8_t* fn_dual_u8,
         __gm__ uint8_t* x_ffn_u8, __gm__ float* post_in_gm, __gm__ float* comb_in_gm,
@@ -180,12 +181,15 @@ __global__ __mix__(1, 2) __schedmode__(1) void megamla_pair(
         constexpr unsigned src = LocalSource;
         const unsigned group = RowSplit ? megamla::row_pair(rank) : 0u;
         const bool k0 = src == 0u || pos / (src == 2u ? 2u : 1u) >= 2048u;
-        ag_index_score_body<LocalSource, !Bracket || RowSplit, RowSplit>(
+        ag_index_score_body<LocalSource, RowSplit || (!Short && !Bracket) || Short == 7, RowSplit>(
             iq_bf16_u8, keys_u8, gain_f32, allowed, score_scratch, codes, pos,
             src, pad, full_tiles, k0, group);
-        ag_rendezvous();
+        // The per-tile handshake has already drained each Cube's score
+        // workspace. Only the vector consumers of codes need to rendezvous.
+        if constexpr (Short >= 5) ag_rendezvous_aiv_only();
+        else ag_rendezvous();
         ML_MARK(3);
-        ag_blocks_select_mx8_overlap_body<LocalSource, 0, false, RowSplit, Bracket>(
+        ag_blocks_select_mx8_overlap_body<LocalSource, 0, false, RowSplit, Bracket, Short>(
             codes, allowed, picks, hist_gm, meta_gm, pos, src, pad,
             ring_u8, new_kv_u8, kv_ring_u8, mx_ws, b_jq, sb_jq, joint_q_16,
             table, q_rot16_u8, b_wa, sb_wa, b_wb, sb_wb, true, false, group);
@@ -360,9 +364,51 @@ extern "C" int run_megamla_v3(
             rank, \
             p0, p1, p2, p3, \
             p4, p5, p6, p7);
-    if (variant >= 2u) {
-        if (variant > 5u) return -2;
-        if (variant >= 4u) {
+    if (variant >= 14u && variant <= 16u) {
+        // Isolate the score boundary (14), earlier Q notification (15)
+        // and resident query scoring (16). L20 stays identical to V13.
+        if (source == 1u) { ML_LAUNCH(false, false, 1, false, false, 3) }
+        else if (variant == 14u) {
+            if (source == 2u) { ML_LAUNCH(false, false, 2, false, false, 5) }
+            else { ML_LAUNCH(false, false, 0, false, false, 5) }
+        } else if (variant == 15u) {
+            if (source == 2u) { ML_LAUNCH(false, false, 2, false, false, 6) }
+            else { ML_LAUNCH(false, false, 0, false, false, 6) }
+        } else {
+            if (source == 2u) { ML_LAUNCH(false, false, 2, false, false, 7) }
+            else { ML_LAUNCH(false, false, 0, false, false, 7) }
+        }
+    } else if (variant == 13u) {
+        if (source == 1u) { ML_LAUNCH(false, false, 1, false, false, 3) }
+        else if (source == 2u) { ML_LAUNCH(false, false, 2, false, false, 4) }
+        else { ML_LAUNCH(false, false, 0, false, false, 4) }
+    } else if (variant == 12u) {
+        if (source == 1u) { ML_LAUNCH(false, false, 1, false, false, 3) }
+        else if (source == 2u) { ML_LAUNCH(false, false, 2, false, false, 3) }
+        else { ML_LAUNCH(false, false, 0, false, false, 3) }
+    } else if (variant == 11u) {
+        // Long sequences: keep row-sharded scoring and send each lane's
+        // final contiguous IDs directly into the exchange buffer.
+        if (source == 1u) { ML_LAUNCH(false, false, 1, false, false, 1) }
+        else if (source == 2u) { ML_LAUNCH(false, false, 2, true, false, 1) }
+        else { ML_LAUNCH(false, false, 0, true, false, 1) }
+    } else if (variant >= 2u) {
+        if (variant > 7u) return -2;
+        if (variant >= 6u) {
+            // Opt-in TP8 selection experiments. Keep ordinary per-rank score
+            // and O projection. V6 writes the final picks directly, V7 also
+            // packs pairs of histogram counts for short worker slices.
+            if (source == 1u) {
+                if (variant == 6u) { ML_LAUNCH(false, false, 1, false, false, 1) }
+                else { ML_LAUNCH(false, false, 1, false, false, 2) }
+            } else if (source == 2u) {
+                if (variant == 6u) { ML_LAUNCH(false, false, 2, false, false, 1) }
+                else { ML_LAUNCH(false, false, 2, false, false, 2) }
+            } else {
+                if (variant == 6u) { ML_LAUNCH(false, false, 0, false, false, 1) }
+                else { ML_LAUNCH(false, false, 0, false, false, 2) }
+            }
+        } else if (variant >= 4u) {
             if (source == 1u) { ML_LAUNCH(false, false, 1, false, true) }
             else if (source == 2u) {
                 if (variant == 5u) { ML_LAUNCH(false, false, 2, true, true) }
