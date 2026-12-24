@@ -8,11 +8,12 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from .backend import get_lib_path
+
 WORLD = 8
 _ROOT_BYTES = 4108
 _PTR = ct.c_void_p
 _WIN_ARRAY = _PTR * WORLD
-_BUILD_DIR = Path(__file__).resolve().parents[1] / "csrc" / "build"
 
 
 def _fn(lib, name: str, *types, restype=ct.c_int):
@@ -47,7 +48,7 @@ class DirectReduce:
         self.rank = dist.get_rank()
         self.index = torch.npu.current_device()
         self._bound_stream = int(torch.npu.current_stream().npu_stream)
-        path = Path(lib_path or (_BUILD_DIR / "libmoe.so")).resolve(strict=True)
+        path = get_lib_path("libmoe.so", lib_path)
         digest = hashlib.sha256(path.read_bytes()).digest()
 
         self._hccl = ct.CDLL(hccl_path)
@@ -115,7 +116,7 @@ class CommOps:
     """Wrapper around csrc/build/libcomm.so for owner-routed TP8 sharded embedding."""
 
     def __init__(self, reducer: DirectReduce, so_path: str | Path | None = None):
-        path = Path(so_path or (_BUILD_DIR / "libcomm.so")).resolve(strict=True)
+        path = get_lib_path("libcomm.so", so_path)
         self.lib = ct.CDLL(str(path))
         self.rank, self.win = reducer.windows()
         u32 = ct.c_uint32

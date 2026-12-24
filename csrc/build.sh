@@ -2,6 +2,54 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
+
+BACKEND="${TPOT41_BACKEND:-bisheng}"
+EXTRA_ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --backend)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --backend requires an argument (bisheng|acc-a5)" >&2
+                exit 2
+            fi
+            BACKEND="$2"
+            shift 2
+            ;;
+        --backend=*)
+            BACKEND="${1#--backend=}"
+            shift
+            ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: build.sh [--backend bisheng|acc-a5] [acc-a5 extra args...]
+
+Options:
+  --backend bisheng|acc-a5   Select compiler backend (default: $TPOT41_BACKEND or bisheng).
+                             When acc-a5 is selected, extra arguments are forwarded to
+                             csrc/build_acc_a5.py (e.g. --ops spec,vocab,hc,attn_indexed).
+EOF
+            exit 0
+            ;;
+        *)
+            EXTRA_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+case "${BACKEND}" in
+    acc-a5|acc_a5|acca5)
+        PY="${PYTHON3:-$(command -v python3 || echo python3)}"
+        exec "$PY" "$DIR/build_acc_a5.py" "${EXTRA_ARGS[@]}"
+        ;;
+    bisheng|"")
+        ;;
+    *)
+        echo "error: unsupported backend '$BACKEND' (expected 'bisheng' or 'acc-a5')" >&2
+        exit 2
+        ;;
+esac
+
 OUT="$DIR/build"
 mkdir -p "$OUT"
 
@@ -75,6 +123,11 @@ build_one hc           "$DIR/hc.asc"           "${ACL_LIBS[@]}" & pids+=($!)
 build_one spec         "$DIR/spec.asc"         "${ACL_LIBS[@]}" & pids+=($!)
 build_one vocab        "$DIR/vocab.asc"        "${ACL_LIBS[@]}" & pids+=($!)
 build_one comm         "$DIR/comm.asc"         "${ACL_LIBS[@]}" & pids+=($!)
+build_one fused_normal_moe "${MTE_FLAGS[@]}" "$DIR/fused_normal_moe.asc" "${ACL_LIBS[@]}" & pids+=($!)
+build_one fused_indexed_moe "${MTE_FLAGS[@]}" "$DIR/fused_indexed_moe.asc" "${ACL_LIBS[@]}" & pids+=($!)
+build_one fused_target_40l "${MTE_FLAGS[@]}" "$DIR/fused_target_40l.asc" "${ACL_LIBS[@]}" & pids+=($!)
+build_one fused_draft_layer "${MTE_FLAGS[@]}" "$DIR/fused_draft_layer.asc" "${ACL_LIBS[@]}" & pids+=($!)
+build_one fused_bookend_pairs "${MTE_FLAGS[@]}" "$DIR/fused_bookend_pairs.asc" "${ACL_LIBS[@]}" & pids+=($!)
 
 rc=0
 for p in "${pids[@]}"; do

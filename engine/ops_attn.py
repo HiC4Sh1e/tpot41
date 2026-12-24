@@ -6,9 +6,9 @@ from pathlib import Path
 from types import SimpleNamespace
 import torch
 
+from .backend import get_lib_path
 from .comm import DirectReduce
 
-_BUILD_DIR = Path(__file__).resolve().parents[1] / "csrc" / "build"
 D = 5120
 
 
@@ -66,7 +66,7 @@ class NormalAttn:
     WS_BYTES = 6 * 1024 * 1024
 
     def __init__(self, layers: list, reducer: DirectReduce, so_path: str | Path | None = None):
-        path = Path(so_path or (_BUILD_DIR / "libattn_normal.so")).resolve(strict=True)
+        path = get_lib_path("libattn_normal.so", so_path)
         self.lib = ctypes.CDLL(str(path))
         p, u, f = ctypes.c_void_p, ctypes.c_uint, ctypes.c_float
         self.fn_comm = self.lib.ag_run_cursor_mx8_comm
@@ -213,6 +213,58 @@ class NormalAttn:
         attn.batch, attn.next_pos = 1, pos + 6
         return res_out, out, next_pre, next_post, next_comb
 
+    def run_fused_hc_engram(
+        self,
+        hc,
+        attn,
+        h: torch.Tensor,
+        pre: torch.Tensor,
+        pending: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        engram,
+        projected_kv: torch.Tensor,
+        pos: int,
+        cursor: torch.Tensor,
+    ):
+        """Run fused Stage-0 Engram + mHC (MergeMode=2) + MXFP8 Normal Attention (Layer 1)."""
+        w, mxw, st = attn.w, attn._mx8, attn._hc_state
+        cp = attn.shared["spec_kv"] if attn.r else attn.ring
+        ncp = 512 if attn.r else 0
+        cp_stride = int(cp.stride(1)) if attn.r else 0
+        out = st["out"]
+
+        h_c, pre_c, kv_c = h.contiguous(), pre.contiguous(), projected_kv.contiguous()
+        x_in, post_in, comb_in = (t.contiguous() for t in pending)
+        x_is_fp32 = 1 if x_in.dtype == torch.float32 else 0
+        res_out = _pick_non_aliasing(st["res_out"], h_c)
+        next_pre = _pick_non_aliasing(st["next_pre"], pre_c)
+        next_post = _pick_non_aliasing(st["next_post"], post_in)
+        next_comb = _pick_non_aliasing(st["next_comb"], comb_in)
+
+        arr = (ctypes.c_void_p * 33)(
+            mxw["b_in"].data_ptr(), mxw["sb_in"].data_ptr(),
+            w["q_norm.weight"].data_ptr(), w["kv_norm.weight"].data_ptr(),
+            mxw["b_q"].data_ptr(), mxw["sb_q"].data_ptr(),
+            mxw["b_a"].data_ptr(), mxw["sb_a"].data_ptr(),
+            mxw["b_b"].data_ptr(), mxw["sb_b"].data_ptr(),
+            attn.ring.data_ptr(), cp.data_ptr(), attn.table.data_ptr(), w["attn_sink"].data_ptr(),
+            out.data_ptr(), self.ws.data_ptr(),
+            h_c.data_ptr(), pre_c.data_ptr(), hc._fn_dual.data_ptr(),
+            x_in.data_ptr(), post_in.data_ptr(), comb_in.data_ptr(),
+            hc.base.data_ptr(), hc.scale.data_ptr(), hc.norm.data_ptr(),
+            res_out.data_ptr(), 0, 0,
+            next_pre.data_ptr(), next_post.data_ptr(), next_comb.data_ptr(),
+            kv_c.data_ptr(), engram.weight.contiguous().data_ptr(),
+        )
+        rc = self.fn_hc_comm(
+            arr, cursor.data_ptr(), int(pos), int(ncp), int(cp_stride), 6, 2,
+            float(attn.c.norm_eps), int(x_is_fp32), float(hc.eps), float(hc.rms_eps),
+            int(hc.rounds), 9, self.rank, self.windows, self.stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"NormalAttn.run_fused_hc_engram failed ({rc})")
+        attn.batch, attn.next_pos = 1, pos + 6
+        return res_out, out, next_pre, next_post, next_comb
+
 
 def _try_pack_raw_mx8(
     raw_mx: dict, names: tuple[str, ...], expected_shape: tuple[int, int], tn: int, dev: torch.device
@@ -248,7 +300,7 @@ class IndexedAttn:
     MXWS_SA_WOB_OFF = 392 * 1024
 
     def __init__(self, layers: list, reducer: DirectReduce, so_path: str | Path | None = None):
-        path = Path(so_path or (_BUILD_DIR / "libattn_indexed.so")).resolve(strict=True)
+        path = get_lib_path("libattn_indexed.so", so_path)
         self.lib = ctypes.CDLL(str(path))
         p, u, f = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_float
 
@@ -532,7 +584,7 @@ class DraftAttn:
     """3-stage DSpark Draft Attention T=5 MXFP8 runner with fused Stage-0 mHC and inline MTE AllReduce."""
 
     def __init__(self, stages: list, reducer: DirectReduce, so_path: str | Path | None = None):
-        path = Path(so_path or (_BUILD_DIR / "libdraft_attn.so")).resolve(strict=True)
+        path = get_lib_path("libdraft_attn.so", so_path)
         self.lib = ctypes.CDLL(str(path))
         p_void = ctypes.c_void_p
         p_arr = ctypes.POINTER(p_void)

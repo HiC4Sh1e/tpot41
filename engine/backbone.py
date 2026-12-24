@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import copy
 from itertools import accumulate, count, islice
 import math
+import os
 from pathlib import Path
 import time
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from .comm import CommOps, DirectReduce, WORLD
 from .ops_attn import DraftAttn, IndexedAttn, NormalAttn
 from .ops_ffn import DraftMoE, TargetMoE
 from .ops_spec import HcBoundary, InputEngram, SpecOps
+from .ops_fused import FusedDraftLayer, FusedIndexedMoE, FusedNormalMoE, FusedTarget40L
 
 BASE_POS = 1024
 PAIRS = (2, 8, 14)
@@ -753,6 +755,65 @@ class TPOTEngine:
         )
         self.hc_boundary = HcBoundary(self.model.layers, self.device)
         self.spec_ops = SpecOps(self.model, self.draft, self.reducer)
+        self._fuse_normal_moe = os.environ.get("TPOT41_FUSE_NORMAL_MOE", "0") == "1"
+        self._fuse_normal_chain = (
+            self._fuse_normal_moe and os.environ.get("TPOT41_FUSE_NORMAL_CHAIN", "0") == "1"
+        )
+        self.fused_normal_moe = (
+            FusedNormalMoE(self.model.layers, self.normal_attn, self.target_moe, self.reducer)
+            if self._fuse_normal_moe
+            else None
+        )
+        if self._fuse_normal_chain and self.fused_normal_moe is not None:
+            self.fused_normal_moe.build_chains([
+                (0, 1),
+                (3, 4, 5, 6, 7),
+                (9, 10, 11, 12, 13),
+                (15, 16, 17, 18, 19),
+                (21, 22, 23),
+                (25, 26, 27),
+                (29, 30, 31),
+                (33, 34, 35),
+                (37, 38, 39),
+            ])
+        self._fuse_indexed_moe = os.environ.get("TPOT41_FUSE_INDEXED_MOE", "0") == "1"
+        self.fused_indexed_moe = (
+            FusedIndexedMoE(self.model.layers, self.indexed_attn, self.target_moe, self.reducer)
+            if self._fuse_indexed_moe
+            else None
+        )
+        self._fuse_target_40l = os.environ.get("TPOT41_FUSE_TARGET_40L", "0") == "1"
+        self.fused_target_40l = (
+            FusedTarget40L(
+                self.model.layers,
+                self.normal_attn,
+                self.indexed_attn,
+                self.target_moe,
+                self.reducer,
+                fused_normal_moe=self.fused_normal_moe,
+                fused_indexed_moe=self.fused_indexed_moe,
+            )
+            if self._fuse_target_40l
+            else None
+        )
+        self._fuse_draft_layer = os.environ.get("TPOT41_FUSE_DRAFT_LAYER", "0") == "1"
+        self._fuse_draft_chain = (
+            self._fuse_draft_layer and os.environ.get("TPOT41_FUSE_DRAFT_CHAIN", "0") == "1"
+        )
+        self.fused_draft_layer = (
+            FusedDraftLayer(self.draft.stages, self.draft_attn, self.draft_moe, self.reducer)
+            if self._fuse_draft_layer
+            else None
+        )
+        if self._fuse_draft_chain and self.fused_draft_layer is not None:
+            self.fused_draft_layer.build_chain()
+        _fuse_pairs = os.environ.get("TPOT41_FUSE_BOOKEND_PAIRS", "0") == "1"
+        self._fuse_verifier_seed = (
+            os.environ.get("TPOT41_FUSE_VERIFIER_SEED", "1" if _fuse_pairs else "0") == "1"
+        )
+        self._fuse_draft_tail_input = (
+            os.environ.get("TPOT41_FUSE_DRAFT_TAIL_INPUT", "1" if _fuse_pairs else "0") == "1"
+        )
         self._recv_pairs_1 = torch.empty((WORLD, 2), dtype=torch.float32, device=self.device)
 
         # Pre-cache 1,024-token base system prefix once & snapshot HBM state
@@ -874,85 +935,189 @@ class TPOTEngine:
         )
         dpre = self.g_draft_pre
         dpending = None
-        for s_idx in range(3):
-            dh, d_attn, dpre, dpost, dcomb = self.draft_attn.forward_hc(
-                s_idx, dh, dpre, self.g_window, pending=dpending
+        if self._fuse_draft_chain:
+            assert self.fused_draft_layer is not None
+            dh, d_ffn, dpre, dpost, dcomb = self.fused_draft_layer.run_chain(
+                dh, dpre, self.g_window, pending=None
             )
-            dh, d_ffn, dpre, dpost, dcomb = self.draft_moe(s_idx, dh, d_attn, dpost, dcomb, dpre)
             dpending = (d_ffn, dpost, dcomb)
-        self.spec_ops.draft_tail(
-            self.draft, dh, dpending[0], dpending[1], dpending[2], dpre,
-            self.g_token, self.g_proposed, self.g_block,
-        )
+        else:
+            for s_idx in range(3):
+                if self._fuse_draft_layer:
+                    assert self.fused_draft_layer is not None
+                    dh, d_ffn, dpre, dpost, dcomb = self.fused_draft_layer(
+                        s_idx, dh, dpre, self.g_window, pending=dpending
+                    )
+                else:
+                    dh, d_attn, dpre, dpost, dcomb = self.draft_attn.forward_hc(
+                        s_idx, dh, dpre, self.g_window, pending=dpending
+                    )
+                    dh, d_ffn, dpre, dpost, dcomb = self.draft_moe(s_idx, dh, d_attn, dpost, dcomb, dpre)
+                dpending = (d_ffn, dpost, dcomb)
+        if self._fuse_draft_tail_input:
+            projections, h, pre = self.spec_ops.fused_draft_tail_input(
+                self.draft, self.input_engram, dh, dpending[0], dpending[1], dpending[2], dpre,
+                self.g_token, self.g_proposed, self.g_block,
+            )
+        else:
+            self.spec_ops.draft_tail(
+                self.draft, dh, dpending[0], dpending[1], dpending[2], dpre,
+                self.g_token, self.g_proposed, self.g_block,
+            )
 
-        # 2. Target 40-Layer Speculative Verification (T=6, 82 kernels total)
-        projections, h, pre = self.input_engram(self.g_block)
+            # 2. Target 40-Layer Speculative Verification (T=6)
+            projections, h, pre = self.input_engram(self.g_block)
         pending = None
         pair_inputs: list[torch.Tensor | None] = [None, None, None]
 
-        for i, layer in enumerate(self.model.layers):
-            a = layer.attn
-            if layer.engram is not None:
-                kv = projections[0 if i == 1 else 1]
-                assert pending is not None
-                if i == 14:
-                    h, y_1x6, attn_out, pre, post, comb = self.indexed_attn.run_fused_hc_engram(
-                        layer.a, a, h, pre, pending, layer.engram, kv,
-                        self.start_pos, self.g_cursor, self.g_tails[2],
-                    )
-                    pair_inputs[2] = y_1x6
-                else:
-                    h, y, pre, post, comb = self.hc_boundary.prepare_after_engram(
-                        layer.a, h, pending, pre, layer.engram, kv
-                    )
-                    attn_out = self.normal_attn.run_standalone(
-                        a, y.view(1, 6, 5120), self.start_pos, self.g_cursor
-                    )
-            elif a.rank_indices:
-                tail_slot = self.g_tails[0] if i == 2 else (self.g_tails[1] if i == 8 else None)
-                h, y_1x6, attn_out, pre, post, comb = self.indexed_attn.run_fused_hc(
-                    layer.a, a, h, pre, pending, self.start_pos, self.g_cursor, tail_slot
-                )
-                if i == 2:
-                    pair_inputs[0] = y_1x6
-                elif i == 8:
-                    pair_inputs[1] = y_1x6
-            else:
-                tap_buf = self.g_tap if i >= 37 else None
-                h, attn_out, pre, post, comb = self.normal_attn.run_fused_hc(
-                    layer.a, a, h, pre, pending, self.start_pos, self.g_cursor,
-                    tap=tap_buf, tap_index=(i - 37),
-                )
-
-            h, summed, pre, post, comb = self.target_moe(i, h, attn_out.view(6, 1, 5120), post, comb, pre)
+        if self._fuse_target_40l:
+            assert self.fused_target_40l is not None
+            h, summed, pre, post, comb, pair_inputs = self.fused_target_40l(
+                h,
+                pre,
+                self.start_pos,
+                self.g_cursor,
+                tap=self.g_tap,
+                engram_kvs=projections,
+                tails=self.g_tails,
+            )
             pending = (summed, post, comb)
+        else:
+            skip_until = -1
+            for i, layer in enumerate(self.model.layers):
+                if i <= skip_until:
+                    continue
+                if (
+                    self._fuse_normal_chain
+                    and self.fused_normal_moe is not None
+                    and i in self.fused_normal_moe.chains
+                ):
+                    ch = self.fused_normal_moe.chains[i]
+                    kv_arg = projections[0] if i == 0 else None
+                    tap_arg = self.g_tap if i == 37 else None
+                    h, summed, pre, post, comb = self.fused_normal_moe.run_chain(
+                        i, h, pre, pending, self.start_pos, self.g_cursor,
+                        tap=tap_arg, engram_kv=kv_arg,
+                    )
+                    pending = (summed, post, comb)
+                    skip_until = ch.layer_ids[-1]
+                    continue
+                a = layer.attn
+                if layer.engram is not None:
+                    kv = projections[0 if i == 1 else 1]
+                    assert pending is not None
+                    if i == 14:
+                        if self._fuse_indexed_moe:
+                            assert self.fused_indexed_moe is not None
+                            h, y_1x6, summed, pre, post, comb = self.fused_indexed_moe(
+                                i, h, pre, pending, self.start_pos, self.g_cursor, self.g_tails[2],
+                                engram_kv=kv,
+                            )
+                            pair_inputs[2] = y_1x6
+                            pending = (summed, post, comb)
+                            continue
+                        h, y_1x6, attn_out, pre, post, comb = self.indexed_attn.run_fused_hc_engram(
+                            layer.a, a, h, pre, pending, layer.engram, kv,
+                            self.start_pos, self.g_cursor, self.g_tails[2],
+                        )
+                        pair_inputs[2] = y_1x6
+                    else:
+                        if self._fuse_normal_moe:
+                            assert self.fused_normal_moe is not None
+                            h, summed, pre, post, comb = self.fused_normal_moe(
+                                i, h, pre, pending, self.start_pos, self.g_cursor, engram_kv=kv
+                            )
+                            pending = (summed, post, comb)
+                            continue
+                        h, attn_out, pre, post, comb = self.normal_attn.run_fused_hc_engram(
+                            layer.a, a, h, pre, pending, layer.engram, kv,
+                            self.start_pos, self.g_cursor,
+                        )
+                elif a.rank_indices:
+                    tail_slot = self.g_tails[0] if i == 2 else (self.g_tails[1] if i == 8 else None)
+                    if self._fuse_indexed_moe:
+                        assert self.fused_indexed_moe is not None
+                        h, y_1x6, summed, pre, post, comb = self.fused_indexed_moe(
+                            i, h, pre, pending, self.start_pos, self.g_cursor, tail_slot,
+                        )
+                        if i == 2:
+                            pair_inputs[0] = y_1x6
+                        elif i == 8:
+                            pair_inputs[1] = y_1x6
+                        pending = (summed, post, comb)
+                        continue
+                    h, y_1x6, attn_out, pre, post, comb = self.indexed_attn.run_fused_hc(
+                        layer.a, a, h, pre, pending, self.start_pos, self.g_cursor, tail_slot
+                    )
+                    if i == 2:
+                        pair_inputs[0] = y_1x6
+                    elif i == 8:
+                        pair_inputs[1] = y_1x6
+                else:
+                    tap_buf = self.g_tap if i >= 37 else None
+                    if self._fuse_normal_moe:
+                        assert self.fused_normal_moe is not None
+                        h, summed, pre, post, comb = self.fused_normal_moe(
+                            i, h, pre, pending, self.start_pos, self.g_cursor,
+                            tap=tap_buf, tap_index=(i - 37),
+                        )
+                        pending = (summed, post, comb)
+                        continue
+                    h, attn_out, pre, post, comb = self.normal_attn.run_fused_hc(
+                        layer.a, a, h, pre, pending, self.start_pos, self.g_cursor,
+                        tap=tap_buf, tap_index=(i - 37),
+                    )
 
-        # 4. Fused 7-in-1 Verifier Epilogue + Dynamic MXFP8 DSpark Seed (2 kernels)
-        prev_cur = self.spec_ops.verifier_epilogue(
-            self.model,
-            self.journal,
-            h, pending[0], pending[1], pending[2], pre,
-            self.g_block,
-            self.g_target,
-            self.g_cursor,
-            self.g_keep,
-            self.g_accepted,
-            self.g_token,
-            self.g_words,
-            self.model.hash.history,
-            pair_inputs,  # type: ignore[arg-type]
-            self.g_tails,
-            start_pos=self.start_pos,
-            stop=self.stop_pos,
-        )
-        self.spec_ops.seed_dynamic(
-            self.draft,
-            self.g_tap.view(1, 6, 3 * 5120),
-            prev_cur,
-            self.g_keep,
-            start_pos=self.start_pos,
-            stop=self.stop_pos,
-        )
+                h, summed, pre, post, comb = self.target_moe(i, h, attn_out.view(6, 1, 5120), post, comb, pre)
+                pending = (summed, post, comb)
+
+        # 4. Fused Verifier Epilogue + Dynamic MXFP8 DSpark Seed
+        if self._fuse_verifier_seed:
+            self.spec_ops.fused_verifier_seed(
+                self.model,
+                self.draft,
+                self.journal,
+                h, pending[0], pending[1], pending[2], pre,
+                self.g_block,
+                self.g_target,
+                self.g_cursor,
+                self.g_keep,
+                self.g_accepted,
+                self.g_token,
+                self.g_words,
+                self.model.hash.history,
+                pair_inputs,  # type: ignore[arg-type]
+                self.g_tails,
+                self.g_tap.view(1, 6, 3 * 5120),
+                start_pos=self.start_pos,
+                stop=self.stop_pos,
+            )
+        else:
+            prev_cur = self.spec_ops.verifier_epilogue(
+                self.model,
+                self.journal,
+                h, pending[0], pending[1], pending[2], pre,
+                self.g_block,
+                self.g_target,
+                self.g_cursor,
+                self.g_keep,
+                self.g_accepted,
+                self.g_token,
+                self.g_words,
+                self.model.hash.history,
+                pair_inputs,  # type: ignore[arg-type]
+                self.g_tails,
+                start_pos=self.start_pos,
+                stop=self.stop_pos,
+            )
+            self.spec_ops.seed_dynamic(
+                self.draft,
+                self.g_tap.view(1, 6, 3 * 5120),
+                prev_cur,
+                self.g_keep,
+                start_pos=self.start_pos,
+                stop=self.stop_pos,
+            )
 
     def _init_spec_graph(self) -> None:
         dev = self.device

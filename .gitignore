@@ -1,5 +1,7 @@
 # Compiled native libraries & build logs
 csrc/build/
+csrc/build_acc_a5*/
+3rdparty/acc-a5/build/
 *.so
 *.o
 
@@ -14,3 +16,4 @@ __pycache__/
 # OS / editor files
 .DS_Store
 *.swp
+.vscode/
