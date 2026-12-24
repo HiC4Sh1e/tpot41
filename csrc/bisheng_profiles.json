@@ -1,0 +1,17 @@
+{
+  "default_opt_flags": ["-O2"],
+  "operators": {
+    "fused_target_40l": {
+      "opt_flags": ["-O3", "-fno-unroll-loops"],
+      "rationale": "Shrinks 40-layer .aicore_binary by ~65 KB (-3.4%), relieving L1 ICache pressure: -27.4 us (-1.01%) 1-card Cold-L2 ABBA and -10.8 to -19.6 us 8-card pure/wall step (bit-exact)."
+    },
+    "fused_draft_layer": {
+      "opt_flags": ["-O3"],
+      "rationale": "3-layer Draft AIV stays <26 KiB inside L1 ICache; -O3 small-loop unrolling yields -0.40 to -0.56 us Cold-L2 ABBA (bit-exact)."
+    },
+    "fused_bookend_pairs": {
+      "opt_flags": ["-O2"],
+      "rationale": "-O2 is Pareto-optimal for Pair A + Pair B (-O3 regresses Pair A by +0.98 us; -fno-unroll-loops regresses Pair B by +1.75 us)."
+    }
+  }
+}

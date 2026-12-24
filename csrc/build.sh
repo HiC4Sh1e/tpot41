@@ -89,22 +89,52 @@ do
     [[ -d "$sub" ]] && ASC_INC+=(-I"$sub")
 done
 
-COMMON_FLAGS=(-std=c++17 -O2 -fPIC -shared --npu-arch=dav-3510 -DASCENDC_DUMP=0)
+COMMON_FLAGS=(-std=c++17 -fPIC -shared --npu-arch=dav-3510 -DASCENDC_DUMP=0)
 MTE_FLAGS=(-DV41_MTE_BLOCKS=16 -DV41_MTE_BANKS=2 -DV41_MTE_POLL_LIMIT=8388608)
 HCCL_LIBS=(-L"$ASC/lib64" -lhccl -lascendcl)
 [[ -e "$ASC/lib64/libhcomm.so" ]] && HCCL_LIBS+=(-lhcomm)
 [[ -e "$ASC/lib64/libc_sec.so" ]] && HCCL_LIBS+=(-lc_sec)
 ACL_LIBS=(-L"$ASC/lib64" -lascendcl)
 
+# Per-operator bisheng optimization flags (loaded from bisheng_profiles.json with built-in fallback).
+# Override per operator via TPOT41_BISHENG_FLAGS_<OP_NAME> (e.g. TPOT41_BISHENG_FLAGS_fused_target_40l="-O2").
+BISHENG_PROFILES="$DIR/bisheng_profiles.json"
+resolve_op_flags() {
+    local name="$1"
+    local env_var="TPOT41_BISHENG_FLAGS_${name}"
+    if [[ -n "${!env_var:-}" ]]; then
+        echo "${!env_var}"
+        return 0
+    fi
+    if [[ -f "$BISHENG_PROFILES" ]] && command -v python3 >/dev/null 2>&1; then
+        python3 - "$BISHENG_PROFILES" "$name" <<'PY' 2>/dev/null && return 0
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+op = cfg.get("operators", {}).get(sys.argv[2], {})
+flags = op.get("opt_flags", cfg.get("default_opt_flags", ["-O2"]))
+print(" ".join(flags))
+PY
+    fi
+    case "$name" in
+        fused_target_40l) echo "-O3 -fno-unroll-loops" ;;
+        fused_draft_layer) echo "-O3" ;;
+        *) echo "-O2" ;;
+    esac
+}
+
 build_one() {
     local name="$1"; shift
     local so="$OUT/lib${name}.so"
     local log="$OUT/${name}.log"
-    if "$CC" "${COMMON_FLAGS[@]}" "${ASC_INC[@]}" "$@" -o "$so.tmp" >"$log" 2>&1 && [[ -s "$so.tmp" ]]; then
+    local op_flags_str
+    op_flags_str="$(resolve_op_flags "$name")"
+    # shellcheck disable=SC2206
+    local op_flags=($op_flags_str)
+    if "$CC" "${COMMON_FLAGS[@]}" "${op_flags[@]}" "${ASC_INC[@]}" "$@" -o "$so.tmp" >"$log" 2>&1 && [[ -s "$so.tmp" ]]; then
         mv "$so.tmp" "$so"
-        echo "  [OK] lib${name}.so ($(wc -c < "$so") bytes)"
+        echo "  [OK] lib${name}.so ($(wc -c < "$so") bytes) [${op_flags_str}]"
     else
-        echo "  [FAIL] lib${name}.so (see $log)" >&2
+        echo "  [FAIL] lib${name}.so [${op_flags_str}] (see $log)" >&2
         head -n 40 "$log" >&2
         rm -f "$so.tmp"
         return 1
