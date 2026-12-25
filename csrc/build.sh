@@ -2,6 +2,54 @@
 set -euo pipefail
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
+
+BACKEND="${TPOT41_BACKEND:-bisheng}"
+EXTRA_ARGS=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --backend)
+            if [[ $# -lt 2 ]]; then
+                echo "error: --backend requires an argument (bisheng|acc-a5)" >&2
+                exit 2
+            fi
+            BACKEND="$2"
+            shift 2
+            ;;
+        --backend=*)
+            BACKEND="${1#--backend=}"
+            shift
+            ;;
+        -h|--help)
+            cat <<'EOF'
+Usage: build.sh [--backend bisheng|acc-a5] [acc-a5 extra args...]
+
+Options:
+  --backend bisheng|acc-a5   Select compiler backend (default: $TPOT41_BACKEND or bisheng).
+                             When acc-a5 is selected, extra arguments are forwarded to
+                             csrc/build_acc_a5.py (e.g. --ops spec,vocab,hc,attn_indexed).
+EOF
+            exit 0
+            ;;
+        *)
+            EXTRA_ARGS+=("$1")
+            shift
+            ;;
+    esac
+done
+
+case "${BACKEND}" in
+    acc-a5|acc_a5|acca5)
+        PY="${PYTHON3:-$(command -v python3 || echo python3)}"
+        exec "$PY" "$DIR/build_acc_a5.py" "${EXTRA_ARGS[@]}"
+        ;;
+    bisheng|"")
+        ;;
+    *)
+        echo "error: unsupported backend '$BACKEND' (expected 'bisheng' or 'acc-a5')" >&2
+        exit 2
+        ;;
+esac
+
 OUT="$DIR/build"
 mkdir -p "$OUT"
 
@@ -41,22 +89,52 @@ do
     [[ -d "$sub" ]] && ASC_INC+=(-I"$sub")
 done
 
-COMMON_FLAGS=(-std=c++17 -O2 -fPIC -shared --npu-arch=dav-3510 -DASCENDC_DUMP=0)
+COMMON_FLAGS=(-std=c++17 -fPIC -shared --npu-arch=dav-3510 -DASCENDC_DUMP=0)
 MTE_FLAGS=(-DV41_MTE_BLOCKS=16 -DV41_MTE_BANKS=2 -DV41_MTE_POLL_LIMIT=8388608)
 HCCL_LIBS=(-L"$ASC/lib64" -lhccl -lascendcl)
 [[ -e "$ASC/lib64/libhcomm.so" ]] && HCCL_LIBS+=(-lhcomm)
 [[ -e "$ASC/lib64/libc_sec.so" ]] && HCCL_LIBS+=(-lc_sec)
 ACL_LIBS=(-L"$ASC/lib64" -lascendcl)
 
+# Per-operator bisheng optimization flags (loaded from bisheng_profiles.json with built-in fallback).
+# Override per operator via TPOT41_BISHENG_FLAGS_<OP_NAME> (e.g. TPOT41_BISHENG_FLAGS_fused_target_40l="-O2").
+BISHENG_PROFILES="$DIR/bisheng_profiles.json"
+resolve_op_flags() {
+    local name="$1"
+    local env_var="TPOT41_BISHENG_FLAGS_${name}"
+    if [[ -n "${!env_var:-}" ]]; then
+        echo "${!env_var}"
+        return 0
+    fi
+    if [[ -f "$BISHENG_PROFILES" ]] && command -v python3 >/dev/null 2>&1; then
+        python3 - "$BISHENG_PROFILES" "$name" <<'PY' 2>/dev/null && return 0
+import json, sys
+cfg = json.load(open(sys.argv[1]))
+op = cfg.get("operators", {}).get(sys.argv[2], {})
+flags = op.get("opt_flags", cfg.get("default_opt_flags", ["-O2"]))
+print(" ".join(flags))
+PY
+    fi
+    case "$name" in
+        fused_target_40l) echo "-O3 -fno-unroll-loops" ;;
+        fused_draft_layer) echo "-O3" ;;
+        *) echo "-O2" ;;
+    esac
+}
+
 build_one() {
     local name="$1"; shift
     local so="$OUT/lib${name}.so"
     local log="$OUT/${name}.log"
-    if "$CC" "${COMMON_FLAGS[@]}" "${ASC_INC[@]}" "$@" -o "$so.tmp" >"$log" 2>&1 && [[ -s "$so.tmp" ]]; then
+    local op_flags_str
+    op_flags_str="$(resolve_op_flags "${name%_rows}")"
+    # shellcheck disable=SC2206
+    local op_flags=($op_flags_str)
+    if "$CC" "${COMMON_FLAGS[@]}" "${op_flags[@]}" "${ASC_INC[@]}" "$@" -o "$so.tmp" >"$log" 2>&1 && [[ -s "$so.tmp" ]]; then
         mv "$so.tmp" "$so"
-        echo "  [OK] lib${name}.so ($(wc -c < "$so") bytes)"
+        echo "  [OK] lib${name}.so ($(wc -c < "$so") bytes) [${op_flags_str}]"
     else
-        echo "  [FAIL] lib${name}.so (see $log)" >&2
+        echo "  [FAIL] lib${name}.so [${op_flags_str}] (see $log)" >&2
         head -n 40 "$log" >&2
         rm -f "$so.tmp"
         return 1
@@ -79,6 +157,12 @@ build_one hc           "$DIR/hc.asc"           "${ACL_LIBS[@]}" & pids+=($!)
 build_one spec         "$DIR/spec.asc"         "${ACL_LIBS[@]}" & pids+=($!)
 build_one vocab        "$DIR/vocab.asc"        "${ACL_LIBS[@]}" & pids+=($!)
 build_one comm         "${indexed_flags[@]}" "$DIR/comm.asc" "${ACL_LIBS[@]}" & pids+=($!)
+build_one fused_normal_moe "${MTE_FLAGS[@]}" "$DIR/fused_normal_moe.asc" "${ACL_LIBS[@]}" & pids+=($!)
+build_one fused_indexed_moe "${MTE_FLAGS[@]}" "$DIR/fused_indexed_moe.asc" "${ACL_LIBS[@]}" & pids+=($!)
+build_one fused_target_40l "${MTE_FLAGS[@]}" "$DIR/fused_target_40l.asc" "${ACL_LIBS[@]}" & pids+=($!)
+build_one fused_target_40l_rows -DTPOT41_FUSED_ROWS=1 "${MTE_FLAGS[@]}" "$DIR/fused_target_40l.asc" "${ACL_LIBS[@]}" & pids+=($!)
+build_one fused_draft_layer "${MTE_FLAGS[@]}" "$DIR/fused_draft_layer.asc" "${ACL_LIBS[@]}" & pids+=($!)
+build_one fused_bookend_pairs "${MTE_FLAGS[@]}" "$DIR/fused_bookend_pairs.asc" "${ACL_LIBS[@]}" & pids+=($!)
 
 rc=0
 for p in "${pids[@]}"; do

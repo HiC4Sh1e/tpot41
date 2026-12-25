@@ -8,11 +8,12 @@ from pathlib import Path
 import torch
 import torch.distributed as dist
 
+from .backend import get_lib_path
+
 WORLD = 8
 _ROOT_BYTES = 4108
 _PTR = ct.c_void_p
 _WIN_ARRAY = _PTR * WORLD
-_BUILD_DIR = Path(__file__).resolve().parents[1] / "csrc" / "build"
 
 
 def _fn(lib, name: str, *types, restype=ct.c_int):
@@ -47,7 +48,7 @@ class DirectReduce:
         self.rank = dist.get_rank()
         self.index = torch.npu.current_device()
         self._bound_stream = int(torch.npu.current_stream().npu_stream)
-        path = Path(lib_path or (_BUILD_DIR / "libmoe.so")).resolve(strict=True)
+        path = get_lib_path("libmoe.so", lib_path)
         digest = hashlib.sha256(path.read_bytes()).digest()
 
         self._hccl = ct.CDLL(hccl_path)
@@ -115,7 +116,7 @@ class CommOps:
     """Wrapper around csrc/build/libcomm.so for owner-routed TP8 sharded embedding."""
 
     def __init__(self, reducer: DirectReduce, so_path: str | Path | None = None):
-        path = Path(so_path or (_BUILD_DIR / "libcomm.so")).resolve(strict=True)
+        path = get_lib_path("libcomm.so", so_path)
         self.lib = ct.CDLL(str(path))
         self.rank, self.win = reducer.windows()
         u32 = ct.c_uint32
@@ -123,6 +124,14 @@ class CommOps:
             self.lib,
             "ag_comm_sharded_embed_rep_bf16",
             _PTR, _PTR, _PTR, u32, u32, u32, u32, u32, ct.POINTER(_PTR), _PTR,
+        )
+        self._journal_embed_fn = _fn(
+            self.lib,
+            "ag_comm_journal_and_sharded_embed_rep_bf16",
+            *([_PTR] * 11),
+            *([u32] * 9),
+            ct.POINTER(_PTR),
+            _PTR,
         )
 
     def sharded_embed(
@@ -153,4 +162,54 @@ class CommOps:
         )
         if rc != 0:
             raise RuntimeError(f"ag_comm_sharded_embed_rep_bf16 failed ({rc})")
+        return out
+
+    def journal_and_sharded_embed(
+        self,
+        ids: torch.Tensor,
+        shard_embed: torch.Tensor,
+        journal,
+        history: torch.Tensor,
+        cursor: torch.Tensor,
+        rope_table: torch.Tensor,
+        rope_window: torch.Tensor,
+        *,
+        T: int = 6,
+        start_pos: int,
+        stop: int,
+        repeat: int = 4,
+        out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        ids_c = ids.contiguous()
+        rows_per_rank, dim = shard_embed.shape
+        if out is None:
+            shape = (*ids_c.shape, dim) if repeat == 1 else (ids_c.numel(), 1, repeat, dim)
+            out = shard_embed.new_empty(shape)
+        stream = int(torch.npu.current_stream(ids_c.device).npu_stream)
+        rc = self._journal_embed_fn(
+            out.data_ptr(),
+            ids_c.data_ptr(),
+            shard_embed.data_ptr(),
+            journal.rings.data_ptr(),
+            journal.bank.data_ptr(),
+            journal.log.data_ptr(),
+            history.data_ptr(),
+            journal.history.data_ptr(),
+            cursor.data_ptr(),
+            rope_table.data_ptr(),
+            rope_window.data_ptr(),
+            int(ids_c.numel()),
+            int(rows_per_rank),
+            int(dim),
+            int(repeat),
+            int(T),
+            int(journal.cap),
+            int(start_pos),
+            int(stop),
+            int(self.rank),
+            self.win,
+            stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"ag_comm_journal_and_sharded_embed_rep_bf16 failed ({rc})")
         return out

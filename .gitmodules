@@ -1,0 +1,3 @@
+[submodule "3rdparty/acc-a5"]
+	path = 3rdparty/acc-a5
+	url = git@github.com:yanghaomai/acc-a5.git

@@ -6,10 +6,10 @@ from pathlib import Path
 from types import SimpleNamespace
 import torch
 
+from .backend import get_lib_path
 from .comm import DirectReduce, WORLD
 from .ops_attn import pack_codes_scales_nz, pack_fn_dual, quantize_e4m3_e8m0
 
-_BUILD_DIR = Path(__file__).resolve().parents[1] / "csrc" / "build"
 _PTR = ctypes.c_void_p
 D = 5120
 
@@ -66,7 +66,7 @@ class InputEngram:
     """Fused 5-in-1 Input Engram + Sharded Vocab Embed + MXFP8 WKV + MTE AllGather Megakernel."""
 
     def __init__(self, hash_state, engrams: list, shard_embed: torch.Tensor, vocab_start: int, reducer: DirectReduce):
-        path = (_BUILD_DIR / "libinput.so").resolve(strict=True)
+        path = get_lib_path("libinput.so")
         self.lib = ctypes.CDLL(str(path))
         u32 = ctypes.c_uint32
         i32 = ctypes.c_int32
@@ -151,7 +151,7 @@ class HcBoundary:
     """Native Dual-BF16 Cube mHC Engram boundary runner (used on Layer 1 & Layer 14 during T=6 decode)."""
 
     def __init__(self, layers: list, device: torch.device):
-        path = (_BUILD_DIR / "libhc.so").resolve(strict=True)
+        path = get_lib_path("libhc.so")
         self.lib = ctypes.CDLL(str(path))
         u32, f32 = ctypes.c_uint32, ctypes.c_float
         self.fn_engram = self.lib.run_ag_hc_boundary_cube_engram
@@ -208,7 +208,7 @@ class SpecOps:
         win_p = ctypes.POINTER(_PTR)
 
         # 1. libvocab.so (top1 + pick for prefill anchor)
-        self.vocab_lib = ctypes.CDLL(str((_BUILD_DIR / "libvocab.so").resolve(strict=True)))
+        self.vocab_lib = ctypes.CDLL(str(get_lib_path("libvocab.so")))
         self.vocab_lib.ag_vocab_top1_ws_bytes.argtypes = []
         self.vocab_lib.ag_vocab_top1_ws_bytes.restype = u32
         self.vocab_lib.ag_vocab_head_top1.argtypes = [_PTR, _PTR, _PTR, _PTR, u32, u32, u32, u32, _PTR]
@@ -217,15 +217,17 @@ class SpecOps:
         self.vocab_lib.ag_vocab_pick.restype = i32
         self.top1_ws = torch.zeros(int(self.vocab_lib.ag_vocab_top1_ws_bytes()), dtype=torch.uint8, device=dev)
 
-        # 2. libspec.so (graph_journal + seed_dynamic_mx8)
-        self.spec_lib = ctypes.CDLL(str((_BUILD_DIR / "libspec.so").resolve(strict=True)))
+        # 2. libspec.so (graph_journal + seed_dynamic_mx8 + seed_dynamic_mx8_tp8)
+        self.spec_lib = ctypes.CDLL(str(get_lib_path("libspec.so")))
         self.spec_lib.run_ag_graph_journal.argtypes = [_PTR] * 15 + [u32, u32, u32, u32, u32, _PTR]
         self.spec_lib.run_ag_graph_journal.restype = i32
         self.spec_lib.run_ag_seed_dynamic_mx8.argtypes = [_PTR] * 20 + [u32, f32, u32, u32, u32, _PTR]
         self.spec_lib.run_ag_seed_dynamic_mx8.restype = i32
+        self.spec_lib.run_ag_seed_dynamic_mx8_tp8.argtypes = [_PTR] * 20 + [u32, f32, u32, u32, u32, u32, win_p, _PTR]
+        self.spec_lib.run_ag_seed_dynamic_mx8_tp8.restype = i32
 
         # 3. libepilogue.so (draft_tail_mte + verifier_epilogue_mte)
-        self.epi_lib = ctypes.CDLL(str((_BUILD_DIR / "libepilogue.so").resolve(strict=True)))
+        self.epi_lib = ctypes.CDLL(str(get_lib_path("libepilogue.so")))
         self.epi_lib.ag_epilogue_ws_bytes.argtypes = []
         self.epi_lib.ag_epilogue_ws_bytes.restype = u32
         self.epi_lib.run_ag_draft_tail_mte.argtypes = (
@@ -238,6 +240,7 @@ class SpecOps:
         self.epi_lib.run_ag_verifier_epilogue_mte.restype = i32
         self.epi_ws = torch.zeros(int(self.epi_lib.ag_epilogue_ws_bytes()), dtype=torch.uint8, device=dev)
         self.prev_cursor = torch.zeros((1,), dtype=torch.int32, device=dev)
+        self._fused_pairs_lib = None
 
         # Pack MXFP8 head + BF16 Markov head + MXFP8 DSpark seed weights once
         self.head_b_mx, self.head_sb_mx = pack_head_mx8(model.head)
@@ -247,6 +250,9 @@ class SpecOps:
 
         c_wm, s_wm = quantize_e4m3_e8m0(draft.main_proj.cpu())
         self.b_wm, self.sb_wm = (t.to(dev) for t in pack_codes_scales_nz(c_wm, s_wm, 80))
+        wm_local = draft.main_proj[self.rank * 640 : (self.rank + 1) * 640].cpu()
+        c_wm_tp8, s_wm_tp8 = quantize_e4m3_e8m0(wm_local)
+        self.b_wm_tp8, self.sb_wm_tp8 = (t.to(dev) for t in pack_codes_scales_nz(c_wm_tp8, s_wm_tp8, 32))
         c_wk, s_wk = quantize_e4m3_e8m0(draft.seed_wkv.cpu())
         self.b_wk, self.sb_wk = (t.to(dev) for t in pack_codes_scales_nz(c_wk, s_wk, 48))
 
@@ -394,15 +400,151 @@ class SpecOps:
     def seed_dynamic(self, draft, hidden: torch.Tensor, prev_cursor: torch.Tensor, keep: torch.Tensor, *, start_pos: int, stop: int) -> None:
         st = self.seed_scratch
         stream = int(torch.npu.current_stream(hidden.device).npu_stream)
-        rc = self.spec_lib.run_ag_seed_dynamic_mx8(
+        rc = self.spec_lib.run_ag_seed_dynamic_mx8_tp8(
             hidden.data_ptr(),
-            self.b_wm.data_ptr(), self.sb_wm.data_ptr(), draft.main_norm.data_ptr(),
+            self.b_wm_tp8.data_ptr(), self.sb_wm_tp8.data_ptr(), draft.main_norm.data_ptr(),
             self.b_wk.data_ptr(), self.sb_wk.data_ptr(), draft.seed_norm.data_ptr(), draft.table.data_ptr(),
             draft.stages[0].ring.data_ptr(), draft.stages[1].ring.data_ptr(), draft.stages[2].ring.data_ptr(),
             st["a_x"].data_ptr(), st["sa_x"].data_ptr(), st["main_f32"].data_ptr(),
             st["a_main"].data_ptr(), st["sa_main"].data_ptr(), st["sa_tmp"].data_ptr(), st["kv_f32"].data_ptr(),
             prev_cursor.data_ptr(), keep.data_ptr(),
-            int(hidden.size(1)), float(draft.c.norm_eps), 1, int(start_pos), int(stop), stream,
+            int(hidden.size(1)), float(draft.c.norm_eps), 1, int(start_pos), int(stop),
+            int(self.rank), self.windows, stream,
         )
         if rc != 0:
-            raise RuntimeError(f"run_ag_seed_dynamic_mx8 failed ({rc})")
+            raise RuntimeError(f"run_ag_seed_dynamic_mx8_tp8 failed ({rc})")
+
+    def _get_fused_pairs_lib(self):
+        if self._fused_pairs_lib is None:
+            u32, i32, f32 = ctypes.c_uint32, ctypes.c_int32, ctypes.c_float
+            win_p = ctypes.POINTER(_PTR)
+            lib = ctypes.CDLL(str(get_lib_path("libfused_bookend_pairs.so")))
+            lib.run_ag_fused_verifier_seed_mte.argtypes = (
+                [_PTR] * 34 + [_PTR] * 18
+                + [u32, u32, u32, f32, u32, u32, u32, u32, u32, u32, f32, u32]
+                + [u32, win_p, _PTR]
+            )
+            lib.run_ag_fused_verifier_seed_mte.restype = ctypes.c_int
+            lib.run_ag_fused_draft_tail_input_mte.argtypes = (
+                [_PTR] * 16 + [_PTR] * 17
+                + [u32, u32, u32, u32, f32, u32, u32, u32]
+                + [i32, u32, u32, i32, u32, u32, i32, i32]
+                + [u32, win_p, _PTR]
+            )
+            lib.run_ag_fused_draft_tail_input_mte.restype = ctypes.c_int
+            self._fused_pairs_lib = lib
+        return self._fused_pairs_lib
+
+    def fused_verifier_seed(
+        self,
+        model,
+        draft,
+        journal,
+        h: torch.Tensor,
+        x: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        pre: torch.Tensor,
+        block: torch.Tensor,
+        target_buf: torch.Tensor,
+        cursor: torch.Tensor,
+        keep: torch.Tensor,
+        accepted: torch.Tensor,
+        token: torch.Tensor,
+        words: torch.Tensor,
+        history: torch.Tensor,
+        pair_inputs: list[torch.Tensor],
+        tails: torch.Tensor,
+        seed_hidden: torch.Tensor,
+        *,
+        start_pos: int,
+        stop: int,
+    ) -> torch.Tensor:
+        lib = self._get_fused_pairs_lib()
+        st = self.seed_scratch
+        n_vocab = int(model.head.size(0))
+        x_is_fp32 = 1 if x.dtype == torch.float32 else 0
+        x2, x8, x14 = (t.contiguous() for t in pair_inputs)
+        stream = int(torch.npu.current_stream(h.device).npu_stream)
+        rc = lib.run_ag_fused_verifier_seed_mte(
+            h.contiguous().data_ptr(), x.contiguous().data_ptr(),
+            post.contiguous().data_ptr(), comb.contiguous().data_ptr(),
+            pre.contiguous().data_ptr(), model.norm.contiguous().data_ptr(),
+            self.head_b_mx.data_ptr(), self.head_sb_mx.data_ptr(), model.head.contiguous().data_ptr(),
+            block.contiguous().data_ptr(), target_buf.data_ptr(),
+            0, 0, 0,
+            cursor.data_ptr(), keep.data_ptr(), accepted.data_ptr(),
+            0, self.prev_cursor.data_ptr(),
+            journal.rings.data_ptr(), journal.bank.data_ptr(), journal.log.data_ptr(),
+            history.data_ptr(), journal.history.data_ptr(), journal.table.data_ptr(),
+            x2.data_ptr(), x8.data_ptr(), x14.data_ptr(), tails.data_ptr(),
+            token.data_ptr(), words.data_ptr(), 0, 0,
+            self.epi_ws.data_ptr(),
+            seed_hidden.contiguous().data_ptr(),
+            self.b_wm_tp8.data_ptr(), self.sb_wm_tp8.data_ptr(), draft.main_norm.data_ptr(),
+            self.b_wk.data_ptr(), self.sb_wk.data_ptr(), draft.seed_norm.data_ptr(), draft.table.data_ptr(),
+            draft.stages[0].ring.data_ptr(), draft.stages[1].ring.data_ptr(), draft.stages[2].ring.data_ptr(),
+            st["a_x"].data_ptr(), st["sa_x"].data_ptr(), st["main_f32"].data_ptr(),
+            st["a_main"].data_ptr(), st["sa_main"].data_ptr(), st["sa_tmp"].data_ptr(), st["kv_f32"].data_ptr(),
+            6, 1, x_is_fp32, float(model.layers[-1].f.rms_eps),
+            n_vocab, int(self.rank * n_vocab),
+            int(journal.cap), int(start_pos), int(stop), 1,
+            float(draft.c.norm_eps), 1,
+            int(self.rank), self.windows, stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"run_ag_fused_verifier_seed_mte failed ({rc})")
+        return self.prev_cursor
+
+    def fused_draft_tail_input(
+        self,
+        draft,
+        input_engram: InputEngram,
+        h: torch.Tensor,
+        x: torch.Tensor,
+        post: torch.Tensor,
+        comb: torch.Tensor,
+        pre: torch.Tensor,
+        anchor_token: torch.Tensor,
+        proposed_buf: torch.Tensor,
+        out_block_buf: torch.Tensor,
+    ):
+        lib = self._get_fused_pairs_lib()
+        hs = input_engram.hash_state
+        g0, g1 = input_engram.g0, input_engram.g1
+        g0_rows, g1_rows = int(g0.rows), int(g1.rows)
+        g0_span = (g0_rows + WORLD - 1) // WORLD
+        g1_span = (g1_rows + WORLD - 1) // WORLD
+        n_vocab = int(draft.model.head.size(0))
+        x_is_fp32 = 1 if x.dtype == torch.float32 else 0
+        embed_is_fp32 = 1 if draft.markov_embed.dtype == torch.float32 else 0
+        stream = int(torch.npu.current_stream(h.device).npu_stream)
+        rc = lib.run_ag_fused_draft_tail_input_mte(
+            h.contiguous().data_ptr(), x.contiguous().data_ptr(),
+            post.contiguous().data_ptr(), comb.contiguous().data_ptr(),
+            pre.contiguous().data_ptr(), draft.norm.contiguous().data_ptr(),
+            self.head_b_mx.data_ptr(), self.head_sb_mx.data_ptr(),
+            anchor_token.contiguous().data_ptr(),
+            draft.markov_embed.contiguous().data_ptr(),
+            self.markov_head_bf16.data_ptr(),
+            proposed_buf.data_ptr(), out_block_buf.data_ptr(), 0, 0,
+            self.epi_ws.data_ptr(),
+            hs.table.data_ptr(),
+            hs.history.data_ptr(), input_engram.hist_scratch.data_ptr(),
+            hs.limbs.data_ptr(), hs.moduli.data_ptr(), hs.origins.data_ptr(),
+            g0.table.data_ptr(), g0.scales.data_ptr(),
+            g1.table.data_ptr(), g1.scales.data_ptr(),
+            input_engram.shard_embed.data_ptr(),
+            input_engram.b0.data_ptr(), input_engram.b1.data_ptr(),
+            input_engram.out_assembled.data_ptr(), input_engram.h_out.data_ptr(), input_engram.pre_out.data_ptr(),
+            input_engram.ws.data_ptr(),
+            5, 5, 1, x_is_fp32, float(draft.stages[-1].f.rms_eps),
+            n_vocab, int(self.rank * n_vocab), embed_is_fp32,
+            int(g0.start), g0_rows, g0_span,
+            int(g1.start), g1_rows, g1_span,
+            input_engram.vocab_start, int(input_engram.shard_embed.size(0)),
+            int(self.rank), self.windows, stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"run_ag_fused_draft_tail_input_mte failed ({rc})")
+        return input_engram.out_assembled.unbind(0), input_engram.h_out, input_engram.pre_out

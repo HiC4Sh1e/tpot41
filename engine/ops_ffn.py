@@ -3,15 +3,17 @@ from __future__ import annotations
 
 import ctypes
 from functools import lru_cache
+import os
 from pathlib import Path
 import warnings
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 
+from .backend import get_lib_path
 from .comm import DirectReduce
+from .ops_attn import quantize_e4m3_e8m0
 
-_BUILD_DIR = Path(__file__).resolve().parents[1] / "csrc" / "build"
 D, H = 5120, 2304
 BF, FP, U8, I32 = torch.bfloat16, torch.float32, torch.uint8, torch.int32
 
@@ -46,6 +48,25 @@ def mx4_lut(device: torch.device) -> torch.Tensor:
     return torch.stack((codes[byte & 15], codes[byte >> 4])).to(device).contiguous()
 
 
+def mx4_e4m3_to_k5_lut(device: torch.device) -> torch.Tensor:
+    """Static [5, 256] uint8 LUT mapping every E4M3fn byte to 5 exact 4-bit E2M1 codes (shifts [+7,+4,+1,-2,-5])."""
+    e2m1_pos = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float64)
+    q_bytes = torch.arange(256, dtype=torch.uint8)
+    vals = q_bytes.view(torch.float8_e4m3fn).double()
+    vals = torch.where(torch.isfinite(vals), vals, torch.zeros_like(vals))
+    lut = torch.zeros((5, 256), dtype=U8)
+    rem = vals.clone()
+    for k, sh in enumerate((6, 4, 0, -3, -7)):
+        sc = float(2.0 ** sh)
+        sgn = (rem < 0).to(U8) << 3
+        u = (rem.abs() / sc).clamp(max=6.0)
+        idx = (u.unsqueeze(-1) - e2m1_pos).abs().argmin(-1).to(U8)
+        lut[k] = sgn | idx
+        q_val = torch.where(rem < 0, -e2m1_pos[idx.long()], e2m1_pos[idx.long()]) * sc
+        rem = rem - q_val
+    return lut.to(device).contiguous()
+
+
 def shard_shared(up: torch.Tensor, down: torch.Tensor, rank: int) -> tuple[torch.Tensor, torch.Tensor]:
     w = H // 8  # 288
     start = rank * w
@@ -53,6 +74,23 @@ def shard_shared(up: torch.Tensor, down: torch.Tensor, rank: int) -> tuple[torch
         up.reshape(2, H, D)[:, start : start + w].contiguous().view(2 * w, D),
         down[:, start : start + w].contiguous(),
     )
+
+
+@torch.no_grad()
+def pack_shared_mxfp8(shup: torch.Tensor, shdown: torch.Tensor, dev: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize & NZ-pack shup [576, 5120] (TN=32, TK=256) and shdown [5120, 288] (TN=160, TK=128) to MXFP8."""
+    raw_u, sc_u = quantize_e4m3_e8m0(shup.cpu())
+    bu = raw_u.reshape(18, 2, 16, 20, 8, 32).permute(0, 3, 4, 1, 2, 5).contiguous()
+    sbu = sc_u.reshape(18, 2, 16, 20, 4, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
+    shup_mx = torch.cat([bu.reshape(-1), sbu.reshape(-1)], dim=0).to(dev).contiguous()
+
+    w_pad = F.pad(shdown.cpu(), (0, 96))  # [5120, 384]
+    raw_d, sc_d = quantize_e4m3_e8m0(w_pad)
+    sc_d[:, 9:] = 127
+    bd = raw_d.reshape(32, 10, 16, 3, 4, 32).permute(0, 3, 4, 1, 2, 5).contiguous()
+    sbd = sc_d.reshape(32, 10, 16, 3, 2, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
+    shdown_mx = torch.cat([bd.reshape(-1), sbd.reshape(-1)], dim=0).to(dev).contiguous()
+    return shup_mx, shdown_mx
 
 
 def nd_to_mx80(w: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -193,6 +231,64 @@ def _redistribute_sym288(
     return b, sb, db, dsb
 
 
+def _redistribute_sym288_mx4direct(
+    w13_q: torch.Tensor, w13_s: torch.Tensor, w2_q: torch.Tensor, w2_s: torch.Tensor, spec: dict
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Redistribute 48 local experts/rank into direct-AIC fp4x2_e2m1_t NZ panels (W13 TK=512, W2 TK=320)."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*allow_internel_format.*")
+        u8_13, s8_13 = w13_q.view(U8), w13_s.view(U8)
+        wq2 = u8_13.view(48, 2, 8, 288, D // 2).permute(2, 0, 1, 3, 4).contiguous()
+        ws2 = s8_13.view(48, 2, 8, 288, D // 32).permute(2, 0, 1, 3, 4).contiguous()
+
+        # W13 main 512 ch (4 tiles of TN=128, TK=512 -> 10 steps x 8 kblks x 128 x 32 B)
+        bm_s = wq2[:, :, :, :256, :].reshape(8, 48, 4, 128, 10, 8, 32).permute(0, 1, 2, 4, 5, 3, 6).reshape(8, -1).contiguous()
+        bm_r = torch.empty_like(bm_s)
+        dist.all_to_all_single(bm_r, bm_s)
+        del bm_s
+
+        # W13 tail 64 ch (1 tile of TN=64, TK=512 -> 10 steps x 8 kblks x 64 x 32 B)
+        bt_s = wq2[:, :, :, 256:, :].reshape(8, 48, 64, 10, 8, 32).permute(0, 1, 3, 4, 2, 5).reshape(8, -1).contiguous()
+        del wq2
+        bt_r = torch.empty_like(bt_s)
+        dist.all_to_all_single(bt_r, bt_s)
+        del bt_s
+        b = torch.cat([bm_r.reshape(-1), bt_r.reshape(-1)], dim=0).view(spec["b"][1])
+        del bm_r, bt_r
+
+        # W13 main/tail scales: [8, 48, tiles, Steps=10, TN/16, KBlks=8, 16, 2]
+        sbm_s = ws2[:, :, :, :256, :].reshape(8, 48, 4, 8, 16, 10, 8, 2).permute(0, 1, 2, 5, 3, 6, 4, 7).reshape(8, -1).contiguous()
+        sbm_r = torch.empty_like(sbm_s)
+        dist.all_to_all_single(sbm_r, sbm_s)
+        del sbm_s
+        sbt_s = ws2[:, :, :, 256:, :].reshape(8, 48, 4, 16, 10, 8, 2).permute(0, 1, 4, 2, 5, 3, 6).reshape(8, -1).contiguous()
+        del ws2
+        sbt_r = torch.empty_like(sbt_s)
+        dist.all_to_all_single(sbt_r, sbt_s)
+        del sbt_s
+        sb = torch.cat([sbm_r.reshape(-1), sbt_r.reshape(-1)], dim=0).view(spec["sb"][1])
+        del sbm_r, sbt_r
+
+        # W2: K=288 -> zero-padded K=320, TN=160 (32 tiles, 5 kblks x 160 x 32 B = 25,600 B per [expert, n_tile])
+        u8_2, s8_2 = w2_q.view(U8), w2_s.view(U8)
+        w2q = F.pad(u8_2.view(48, D, 8, 144).permute(2, 0, 1, 3), (0, 16), value=0).contiguous()
+        db_s = w2q.view(8, 48, 32, 160, 5, 32).permute(0, 1, 2, 4, 3, 5).reshape(8, -1).contiguous()
+        del w2q
+        db_r = torch.empty_like(db_s)
+        dist.all_to_all_single(db_r, db_s)
+        del db_s
+        db = db_r.view(384, 32, 25600)
+
+        w2s = F.pad(s8_2.view(48, D, 8, 9).permute(2, 0, 1, 3), (0, 1), value=127).contiguous()
+        dsb_s = w2s.view(8, 48, 32, 10, 16, 5, 2).permute(0, 1, 2, 3, 5, 4, 6).reshape(8, -1).contiguous()
+        del w2s
+        dsb_r = torch.empty_like(dsb_s)
+        dist.all_to_all_single(dsb_r, dsb_s)
+        del dsb_s
+        dsb = dsb_r.view(384, 32, 1600)
+    return b, sb, db, dsb
+
+
 def target_schema(t: int = 6) -> dict[str, tuple[torch.dtype, tuple[int, ...]]]:
     w = H // 8
     res, vec, mix = (BF, (t, 1, 4, D)), (FP, (t, 1, 4)), (FP, (t, 1, 4, 4))
@@ -289,9 +385,16 @@ class TargetMoE:
     """Permanent 40-layer Pure TP8 Mega-MoE runner (supports T=6 decode & chunked prefill)."""
 
     def __init__(self, layers: list, rank: int, so_path: str | Path | None = None):
-        path = Path(so_path or (_BUILD_DIR / "libmoe.so")).resolve(strict=True)
+        path = get_lib_path("libmoe.so", so_path)
         self.lib = ctypes.CDLL(str(path))
-        self.fn = self.lib.project_ffn_tp8_bf16
+        self.use_mx4_direct = os.environ.get("TPOT41_MOE_MX4_DIRECT", "0") == "1"
+        self.use_mx8_shared = (not self.use_mx4_direct) and (os.environ.get("TPOT41_MOE_MX8_SHARED", "0") == "1")
+        if self.use_mx4_direct:
+            self.fn = self.lib.project_ffn_tp8_bf16_mx4direct
+        elif self.use_mx8_shared:
+            self.fn = self.lib.project_ffn_tp8_bf16_mx8sh
+        else:
+            self.fn = self.lib.project_ffn_tp8_bf16
         self.fn.argtypes = _FFN_ARGTYPES
         self.fn.restype = ctypes.c_int
         self.rank = int(rank)
@@ -299,15 +402,20 @@ class TargetMoE:
         self.spec_keys = tuple(target_schema(6).keys())
         spec = target_schema(6)
         dev = layers[0].f.fn.device
-        lut_buf = mx4_lut(dev)
+        lut_buf = mx4_e4m3_to_k5_lut(dev) if self.use_mx4_direct else mx4_lut(dev)
 
         self.layers: list[tuple[dict[str, torch.Tensor], ctypes.Array, tuple[float, float, float, float]]] = []
         for idx, dec_layer in enumerate(layers):
             m, hc = dec_layer.moe, dec_layer.f
-            b, sb, db, dsb = _redistribute_sym288(m.up[0], m.up[1], m.down[0], m.down[1], spec)
+            if self.use_mx4_direct:
+                b, sb, db, dsb = _redistribute_sym288_mx4direct(m.up[0], m.up[1], m.down[0], m.down[1], spec)
+            else:
+                b, sb, db, dsb = _redistribute_sym288(m.up[0], m.up[1], m.down[0], m.down[1], spec)
             m.up = m.down = None
 
             shup, shdown = shard_shared(m.shared13, m.shared2, self.rank)
+            if self.use_mx8_shared:
+                shup, shdown = pack_shared_mxfp8(shup, shdown, dev)
             m.shared13 = m.shared2 = None
 
             gate = m.gate.to(BF).contiguous()
@@ -335,6 +443,8 @@ class TargetMoE:
             for key, (dtype, shape) in spec.items():
                 if key in v or key in ("h", "attn", "post", "comb", "pre"):
                     continue
+                if self.use_mx4_direct and key == "sa":
+                    shape = (2, D // 256, 128)
                 buf = _alloc_aligned(shape, dtype, dev, 64 if key == "ids" else 32)
                 if key in ("a", "da"):
                     buf.zero_()
@@ -431,10 +541,72 @@ class TargetMoE:
 class DraftMoE:
     """Permanent 3-stage Pure TP8 Draft Mega-MoE runner (T=5)."""
 
+    @staticmethod
+    def _redistribute_sym288_mx4direct(
+        w13_q: torch.Tensor, w13_s: torch.Tensor, w2_q: torch.Tensor, w2_s: torch.Tensor, spec: dict
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Redistribute 16 local experts/rank (128 total) into direct-AIC fp4x2_e2m1_t NZ panels (W13 TK=512, W2 TN=80 TK=320)."""
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=".*allow_internel_format.*")
+            u8_13, s8_13 = w13_q.view(U8), w13_s.view(U8)
+            wq2 = u8_13.view(16, 2, 8, 288, D // 2).permute(2, 0, 1, 3, 4).contiguous()
+            ws2 = s8_13.view(16, 2, 8, 288, D // 32).permute(2, 0, 1, 3, 4).contiguous()
+
+            # W13 main 512 ch (4 tiles of TN=128, TK=512 -> 10 steps x 8 kblks x 128 x 32 B)
+            bm_s = wq2[:, :, :, :256, :].reshape(8, 16, 4, 128, 10, 8, 32).permute(0, 1, 2, 4, 5, 3, 6).reshape(8, -1).contiguous()
+            bm_r = torch.empty_like(bm_s)
+            dist.all_to_all_single(bm_r, bm_s)
+            del bm_s
+
+            # W13 tail 64 ch (1 tile of TN=64, TK=512 -> 10 steps x 8 kblks x 64 x 32 B)
+            bt_s = wq2[:, :, :, 256:, :].reshape(8, 16, 64, 10, 8, 32).permute(0, 1, 3, 4, 2, 5).reshape(8, -1).contiguous()
+            del wq2
+            bt_r = torch.empty_like(bt_s)
+            dist.all_to_all_single(bt_r, bt_s)
+            del bt_s
+            b = torch.cat([bm_r.reshape(-1), bt_r.reshape(-1)], dim=0).view(spec["b"][1])
+            del bm_r, bt_r
+
+            # W13 main/tail scales: [8, 16, tiles, Steps=10, TN/16, KBlks=8, 16, 2]
+            sbm_s = ws2[:, :, :, :256, :].reshape(8, 16, 4, 8, 16, 10, 8, 2).permute(0, 1, 2, 5, 3, 6, 4, 7).reshape(8, -1).contiguous()
+            sbm_r = torch.empty_like(sbm_s)
+            dist.all_to_all_single(sbm_r, sbm_s)
+            del sbm_s
+            sbt_s = ws2[:, :, :, 256:, :].reshape(8, 16, 4, 16, 10, 8, 2).permute(0, 1, 4, 2, 5, 3, 6).reshape(8, -1).contiguous()
+            del ws2
+            sbt_r = torch.empty_like(sbt_s)
+            dist.all_to_all_single(sbt_r, sbt_s)
+            del sbt_s
+            sb = torch.cat([sbm_r.reshape(-1), sbt_r.reshape(-1)], dim=0).view(spec["sb"][1])
+            del sbm_r, sbt_r
+
+            # W2: K=288 -> zero-padded K=320, TN=80 (64 tiles, 5 kblks x 80 x 32 B = 12,800 B per [expert, n_tile])
+            u8_2, s8_2 = w2_q.view(U8), w2_s.view(U8)
+            w2q = F.pad(u8_2.view(16, D, 8, 144).permute(2, 0, 1, 3), (0, 16), value=0).contiguous()
+            db_s = w2q.view(8, 16, 64, 80, 5, 32).permute(0, 1, 2, 4, 3, 5).reshape(8, -1).contiguous()
+            del w2q
+            db_r = torch.empty_like(db_s)
+            dist.all_to_all_single(db_r, db_s)
+            del db_s
+            db = db_r.view(128, 64, 12800)
+
+            w2s = F.pad(s8_2.view(16, D, 8, 9).permute(2, 0, 1, 3), (0, 1), value=127).contiguous()
+            dsb_s = w2s.view(8, 16, 64, 5, 16, 5, 2).permute(0, 1, 2, 3, 5, 4, 6).reshape(8, -1).contiguous()
+            del w2s
+            dsb_r = torch.empty_like(dsb_s)
+            dist.all_to_all_single(dsb_r, dsb_s)
+            del dsb_s
+            dsb = dsb_r.view(128, 64, 800)
+        return b, sb, db, dsb
+
     def __init__(self, stages: list, reducer: DirectReduce, so_path: str | Path | None = None):
-        path = Path(so_path or (_BUILD_DIR / "libdraft_ffn.so")).resolve(strict=True)
+        path = get_lib_path("libdraft_ffn.so", so_path)
         self.lib = ctypes.CDLL(str(path))
-        self.fn = self.lib.project_draft_ffn_tp8_ext
+        self.use_mx4_direct = os.environ.get("TPOT41_DRAFT_MOE_MX4_DIRECT", "0") == "1"
+        if self.use_mx4_direct:
+            self.fn = self.lib.project_draft_ffn_tp8_bf16_mx4direct_ext
+        else:
+            self.fn = self.lib.project_draft_ffn_tp8_ext
         self.fn.argtypes = _FFN_ARGTYPES[:-1] + [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
         self.fn.restype = ctypes.c_int
         self.rank, self.windows = reducer.windows()
@@ -447,27 +619,31 @@ class DraftMoE:
         self.stages: list[tuple[dict[str, torch.Tensor], ctypes.Array, tuple[float, float, float, float]]] = []
         for stage in stages:
             m, hc = stage.moe, stage.f
-            b_mx, sb_mx = nd_to_mx80(m.up[0], m.up[1])
-            m.up = None
-            b = _redistribute_bank(
-                b_mx.view(spec["b"][1]), local_experts=16, total_experts=128, up=True, is_scale=False, rank=self.rank
-            )
-            del b_mx
-            sb = _redistribute_bank(
-                sb_mx.view(spec["sb"][1]), local_experts=16, total_experts=128, up=True, is_scale=True, rank=self.rank
-            )
-            del sb_mx
+            if self.use_mx4_direct:
+                b, sb, db, dsb = self._redistribute_sym288_mx4direct(m.up[0], m.up[1], m.down[0], m.down[1], spec)
+                m.up = m.down = None
+            else:
+                b_mx, sb_mx = nd_to_mx80(m.up[0], m.up[1])
+                m.up = None
+                b = _redistribute_bank(
+                    b_mx.view(spec["b"][1]), local_experts=16, total_experts=128, up=True, is_scale=False, rank=self.rank
+                )
+                del b_mx
+                sb = _redistribute_bank(
+                    sb_mx.view(spec["sb"][1]), local_experts=16, total_experts=128, up=True, is_scale=True, rank=self.rank
+                )
+                del sb_mx
 
-            db_mx, dsb_mx = nd_to_mx80(m.down[0], m.down[1])
-            m.down = None
-            db = _redistribute_bank(
-                db_mx.view(spec["db"][1]), local_experts=16, total_experts=128, up=False, is_scale=False, rank=self.rank
-            )
-            del db_mx
-            dsb = _redistribute_bank(
-                dsb_mx.view(spec["dsb"][1]), local_experts=16, total_experts=128, up=False, is_scale=True, rank=self.rank
-            )
-            del dsb_mx
+                db_mx, dsb_mx = nd_to_mx80(m.down[0], m.down[1])
+                m.down = None
+                db = _redistribute_bank(
+                    db_mx.view(spec["db"][1]), local_experts=16, total_experts=128, up=False, is_scale=False, rank=self.rank
+                )
+                del db_mx
+                dsb = _redistribute_bank(
+                    dsb_mx.view(spec["dsb"][1]), local_experts=16, total_experts=128, up=False, is_scale=True, rank=self.rank
+                )
+                del dsb_mx
 
             shup, shdown = shard_shared(m.shared13, m.shared2, self.rank)
             m.shared13 = m.shared2 = None
@@ -495,6 +671,15 @@ class DraftMoE:
             for key, (dtype, shape) in spec.items():
                 if key in v or key in ("h", "attn", "post", "comb", "pre"):
                     continue
+                if self.use_mx4_direct:
+                    if key == "sa":
+                        shape = (2, D // 256, 128)
+                    elif key == "dsa":
+                        shape = (48, 128)
+                    elif key == "up":
+                        shape = (15, 32, 576)
+                    elif key == "down":
+                        shape = (25, D)
                 buf = _alloc_aligned(shape, dtype, dev, 64 if key == "ids" else 32)
                 if key in ("a", "da"):
                     buf.zero_()

@@ -1,3 +1,68 @@
+// Paired 12-row gate/shared-up launch. The six-row gate-first signal map does not cover both requests.
+__aicore__ inline void mega_gate_shup_and_preload_tp8(
+        __gm__ bfloat16_t* x, __gm__ float* logits,
+        __gm__ bfloat16_t* xq, __gm__ float* shared_up_r,
+        __gm__ uint8_t* a, __gm__ uint8_t* sa, __gm__ bfloat16_t* shdown_r,
+        unsigned rows) {
+    constexpr unsigned K = 5120, M = 16, Width = 32, Step = 512, KSteps = K / Step;
+    if (block_idx < 30u) {
+        const bool is_gate = (block_idx < 12u);
+        const unsigned worker = is_gate ? block_idx : (block_idx - 12u);
+        const unsigned N = is_gate ? 384u : 576u;
+        __gm__ bfloat16_t* in_ptr = is_gate ? x : xq;
+        __gm__ float* out_ptr = is_gate ? logits : shared_up_r;
+
+        __cbuf__ bfloat16_t* input = (__cbuf__ bfloat16_t*)asc_get_phy_buf_addr(0);
+        __cbuf__ bfloat16_t* panel = input + M * K;
+        __ca__ bfloat16_t* lhs = (__ca__ bfloat16_t*)asc_get_phy_buf_addr(0);
+        __cb__ bfloat16_t* rhs = (__cb__ bfloat16_t*)asc_get_phy_buf_addr(0);
+        __cc__ float* acc = (__cc__ float*)asc_get_phy_buf_addr(0);
+
+        asc_set_gm2l1_nz_para(1, 1, M, 0);
+        asc_copy_gm2l1_nd2nz(input, in_ptr, K * sizeof(bfloat16_t),
+                             asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, rows, K, 0, false);
+        asc_fill_value_config padding{};
+        padding.repeat = K / 16; padding.blk_num = M - rows; padding.dst_gap = rows;
+        asc_fill_l1(input + rows * 16, 0u, padding);
+        asc_sync_notify(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        asc_sync_wait(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+
+        for (unsigned t = 0; t < KSteps; ++t) {
+            event_t slot = (t & 1u) ? EVENT_ID1 : EVENT_ID0;
+            __ca__ bfloat16_t* la = lhs + (t & 1u) * M * Step;
+            __cb__ bfloat16_t* rb = rhs + (t & 1u) * Width * Step;
+            if (t >= 2u) asc_sync_wait(PIPE_M, PIPE_MTE1, slot);
+            asc_copy_l12l0a(la, input + t * M * Step, 0, 0, 1, Step / 16, 1, 1);
+            asc_copy_l12l0b(rb, panel + t * Width * Step, 0, 0,
+                            Width / 16, Step / 16, Width / 16, Width / 16);
+            if (t + 1u == KSteps) {
+                asc_sync_notify(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+                asc_sync_wait(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+                mega_preload_a_sa_shdown_s1<false>(a, sa, shdown_r);
+            }
+            asc_sync_notify(PIPE_MTE1, PIPE_M, slot);
+            asc_sync_wait(PIPE_MTE1, PIPE_M, slot);
+            if (t > 0u) asc_sync_pipe(PIPE_M);
+            asc_mmad(acc, la, rb, M, Step, Width, asc_unit_flag_mode::DISABLE, true, false, t == 0u);
+            if (t + 2u < KSteps) asc_sync_notify(PIPE_M, PIPE_MTE1, slot);
+        }
+        asc_sync_notify(PIPE_M, PIPE_FIX, EVENT_ID0);
+        asc_sync_wait(PIPE_M, PIPE_FIX, EVENT_ID0);
+        asc_set_l0c_copy_nz_para(1, 0, 0);
+        asc_copy_l0c2gm(out_ptr + worker * Width, acc, Width, rows, N, M,
+                        asc_store_l2_cache_mode::NORMAL_LAST_VICTIM,
+                        asc_unit_flag_mode::DISABLE, asc_quant_mode::NoQuant,
+                        asc_relu_pre_mode::NONE, false, true, false, false);
+        asc_sync_pipe(PIPE_FIX);
+    } else {
+        mega_preload_a_sa_shdown_s1<false>(a, sa, shdown_r);
+    }
+    asc_sync_inter_arrive(PIPE_FIX, 11);
+    asc_sync_inter_wait(PIPE_S, 11);
+    asc_sync_intra_arrive(PIPE_S, 13);
+    asc_sync_intra_arrive(PIPE_S, 29);
+}
+
 #pragma once
 
 // Included at the end of moe.asc. Inputs are individual kernel arguments:
@@ -105,11 +170,11 @@ __global__ __mix__(1, 2) __schedmode__(1) void mx_mega_tp8_batch_bf16_kernel(
                     mega_read_l1_hot(panel + ABytes, sa + ABytes / 32u, ABytes / 32u);
                 }
             }
-            mega_routed_tp8<true, false, true, true>(
+            mega_routed_tp8<true, false, true, false, true>(
                 a + j * ABytes, b, sa + j * (ABytes / 32u), sb,
                 da + j * DaBytes, db, dsa + j * (DaBytes / 32u), dsb, table,
                 ids + j * Rows * 8u, coeff + j * Rows * 8u, up, down, Rows, rank,
-                mid_r, shared_r + j * Rows * D, out + lane * Rows * D, windows, j);
+                nullptr, mid_r, shared_r + j * Rows * D, out + lane * Rows * D, windows, nullptr, j);
             // All cores drain W2, reads of shared scratch, and the wire
             // stores before any participant can start the next request.
             if (lane + 1u < batch) mx_rendezvous();

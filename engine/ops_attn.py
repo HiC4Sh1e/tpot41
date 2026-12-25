@@ -6,9 +6,9 @@ from pathlib import Path
 from types import SimpleNamespace
 import torch
 
+from .backend import get_lib_path
 from .comm import DirectReduce
 
-_BUILD_DIR = Path(__file__).resolve().parents[1] / "csrc" / "build"
 D = 5120
 
 
@@ -66,7 +66,7 @@ class NormalAttn:
     WS_BYTES = 6 * 1024 * 1024
 
     def __init__(self, layers: list, reducer: DirectReduce, so_path: str | Path | None = None):
-        path = Path(so_path or (_BUILD_DIR / "libattn_normal.so")).resolve(strict=True)
+        path = get_lib_path("libattn_normal.so", so_path)
         self.lib = ctypes.CDLL(str(path))
         p, u, f = ctypes.c_void_p, ctypes.c_uint, ctypes.c_float
         self.fn_comm = self.lib.ag_run_cursor_mx8_comm
@@ -104,29 +104,27 @@ class NormalAttn:
                 b_b=b_b.view(64, 4, 80 * 256),
                 sb_b=sb_b.view(64, 4, (80 * 256) // 32),
             )
-            if dec_layer.engram is None:
-                dec_layer.a._fn_dual = pack_fn_dual(dec_layer.a.fn)
-                a._hc_state = dict(
-                    out=torch.empty((1, 6, D), dtype=torch.float32, device=dev),
-                    res_out=(
-                        torch.empty((6, 1, 4, D), dtype=torch.bfloat16, device=dev),
-                        torch.empty((6, 1, 4, D), dtype=torch.bfloat16, device=dev),
-                    ),
-                    next_pre=(
-                        torch.empty((6, 1, 4), dtype=torch.float32, device=dev),
-                        torch.empty((6, 1, 4), dtype=torch.float32, device=dev),
-                    ),
-                    next_post=(
-                        torch.empty((6, 1, 4), dtype=torch.float32, device=dev),
-                        torch.empty((6, 1, 4), dtype=torch.float32, device=dev),
-                    ),
-                    next_comb=(
-                        torch.empty((6, 1, 4, 4), dtype=torch.float32, device=dev),
-                        torch.empty((6, 1, 4, 4), dtype=torch.float32, device=dev),
-                    ),
-                )
-            else:
-                a._out_f32 = torch.empty((1, 6, D), dtype=torch.float32, device=dev)
+            dec_layer.a._fn_dual = pack_fn_dual(dec_layer.a.fn)
+            a._hc_state = dict(
+                out=torch.empty((1, 6, D), dtype=torch.float32, device=dev),
+                res_out=(
+                    torch.empty((6, 1, 4, D), dtype=torch.bfloat16, device=dev),
+                    torch.empty((6, 1, 4, D), dtype=torch.bfloat16, device=dev),
+                ),
+                next_pre=(
+                    torch.empty((6, 1, 4), dtype=torch.float32, device=dev),
+                    torch.empty((6, 1, 4), dtype=torch.float32, device=dev),
+                ),
+                next_post=(
+                    torch.empty((6, 1, 4), dtype=torch.float32, device=dev),
+                    torch.empty((6, 1, 4), dtype=torch.float32, device=dev),
+                ),
+                next_comb=(
+                    torch.empty((6, 1, 4, 4), dtype=torch.float32, device=dev),
+                    torch.empty((6, 1, 4, 4), dtype=torch.float32, device=dev),
+                ),
+            )
+            a._out_f32 = a._hc_state["out"]
 
     def run_standalone(self, attn, x: torch.Tensor, pos: int, cursor: torch.Tensor) -> torch.Tensor:
         """Run Normal Attention without Stage-0 mHC (used on Layer 1 Engram)."""
@@ -215,6 +213,58 @@ class NormalAttn:
         attn.batch, attn.next_pos = 1, pos + 6
         return res_out, out, next_pre, next_post, next_comb
 
+    def run_fused_hc_engram(
+        self,
+        hc,
+        attn,
+        h: torch.Tensor,
+        pre: torch.Tensor,
+        pending: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        engram,
+        projected_kv: torch.Tensor,
+        pos: int,
+        cursor: torch.Tensor,
+    ):
+        """Run fused Stage-0 Engram + mHC (MergeMode=2) + MXFP8 Normal Attention (Layer 1)."""
+        w, mxw, st = attn.w, attn._mx8, attn._hc_state
+        cp = attn.shared["spec_kv"] if attn.r else attn.ring
+        ncp = 512 if attn.r else 0
+        cp_stride = int(cp.stride(1)) if attn.r else 0
+        out = st["out"]
+
+        h_c, pre_c, kv_c = h.contiguous(), pre.contiguous(), projected_kv.contiguous()
+        x_in, post_in, comb_in = (t.contiguous() for t in pending)
+        x_is_fp32 = 1 if x_in.dtype == torch.float32 else 0
+        res_out = _pick_non_aliasing(st["res_out"], h_c)
+        next_pre = _pick_non_aliasing(st["next_pre"], pre_c)
+        next_post = _pick_non_aliasing(st["next_post"], post_in)
+        next_comb = _pick_non_aliasing(st["next_comb"], comb_in)
+
+        arr = (ctypes.c_void_p * 33)(
+            mxw["b_in"].data_ptr(), mxw["sb_in"].data_ptr(),
+            w["q_norm.weight"].data_ptr(), w["kv_norm.weight"].data_ptr(),
+            mxw["b_q"].data_ptr(), mxw["sb_q"].data_ptr(),
+            mxw["b_a"].data_ptr(), mxw["sb_a"].data_ptr(),
+            mxw["b_b"].data_ptr(), mxw["sb_b"].data_ptr(),
+            attn.ring.data_ptr(), cp.data_ptr(), attn.table.data_ptr(), w["attn_sink"].data_ptr(),
+            out.data_ptr(), self.ws.data_ptr(),
+            h_c.data_ptr(), pre_c.data_ptr(), hc._fn_dual.data_ptr(),
+            x_in.data_ptr(), post_in.data_ptr(), comb_in.data_ptr(),
+            hc.base.data_ptr(), hc.scale.data_ptr(), hc.norm.data_ptr(),
+            res_out.data_ptr(), 0, 0,
+            next_pre.data_ptr(), next_post.data_ptr(), next_comb.data_ptr(),
+            kv_c.data_ptr(), engram.weight.contiguous().data_ptr(),
+        )
+        rc = self.fn_hc_comm(
+            arr, cursor.data_ptr(), int(pos), int(ncp), int(cp_stride), 6, 2,
+            float(attn.c.norm_eps), int(x_is_fp32), float(hc.eps), float(hc.rms_eps),
+            int(hc.rounds), 9, self.rank, self.windows, self.stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"NormalAttn.run_fused_hc_engram failed ({rc})")
+        attn.batch, attn.next_pos = 1, pos + 6
+        return res_out, out, next_pre, next_post, next_comb
+
 
 def _try_pack_raw_mx8(
     raw_mx: dict, names: tuple[str, ...], expected_shape: tuple[int, int], tn: int, dev: torch.device
@@ -279,7 +329,7 @@ class IndexedAttn:
         dist.barrier()
 
     def __init__(self, layers: list, reducer: DirectReduce, so_path: str | Path | None = None):
-        path = Path(so_path or (_BUILD_DIR / "libattn_indexed.so")).resolve(strict=True)
+        path = get_lib_path("libattn_indexed.so", so_path)
         self.lib = ctypes.CDLL(str(path))
         p, u, f = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_float
 
@@ -290,6 +340,10 @@ class IndexedAttn:
         self.fn_hc_comm = self.lib.run_indexed_hc_cursor_mx8_comm
         self.fn_hc_comm.argtypes = [p] * 62 + [u, u, u, f, u, u, u, f, f, u, u] + [p] * 8 + [p]
         self.fn_hc_comm.restype = ctypes.c_int
+
+        self.fn_hc_engram_comm = self.lib.run_indexed_hc_engram_cursor_mx8_comm
+        self.fn_hc_engram_comm.argtypes = [p] * 64 + [u, u, u, f, u, u, u, f, f, u, u] + [p] * 8 + [p]
+        self.fn_hc_engram_comm.restype = ctypes.c_int
 
         self.rank, arr = reducer.windows()
         self.win_tuple = tuple(arr[i] for i in range(8))
@@ -398,12 +452,11 @@ class IndexedAttn:
                     torch.empty((6, 1, 4, 4), device=dev, dtype=torch.float32),
                 ),
             )
-            if dec_layer.engram is None:
-                sc = dec_layer.a.scale.float().flatten()
-                scale_pad = torch.zeros((8,), device=dev, dtype=torch.float32)
-                scale_pad[: sc.numel()] = sc
-                dec_layer.a._fn_dual = pack_fn_dual(dec_layer.a.fn)
-                dec_layer.a._scale_pad = scale_pad
+            sc = dec_layer.a.scale.float().flatten()
+            scale_pad = torch.zeros((8,), device=dev, dtype=torch.float32)
+            scale_pad[: sc.numel()] = sc
+            dec_layer.a._fn_dual = pack_fn_dual(dec_layer.a.fn)
+            dec_layer.a._scale_pad = scale_pad
 
     def _build_args(self, attn, x_1x6: torch.Tensor, pos: int, cursor: torch.Tensor, graph_tail: torch.Tensor | None):
         c, w, shared, mxw, st = attn.c, attn.w, attn.shared, attn._mx8, attn._state
@@ -530,12 +583,53 @@ class IndexedAttn:
         self._finish_shared(attn, source, pos, bank, keys, allowed)
         return res_out, y_1x6, st["out_f32_16"][:6].unsqueeze(0), next_pre, next_post, next_comb
 
+    def run_fused_hc_engram(
+        self,
+        hc,
+        attn,
+        h: torch.Tensor,
+        pre: torch.Tensor,
+        pending: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
+        engram,
+        projected_kv: torch.Tensor,
+        pos: int,
+        cursor: torch.Tensor,
+        graph_tail: torch.Tensor | None,
+    ):
+        """Run fused Stage-0 Engram + mHC + MXFP8 Indexed Attention in a single launch (Layer 14)."""
+        st = attn._state
+        y_1x6 = st["hc_y"]
+        h_c, pre_c, kv_c = h.contiguous(), pre.contiguous(), projected_kv.contiguous()
+        x_in, post_in, comb_in = (t.contiguous() for t in pending)
+        res_out = _pick_non_aliasing(st["hc_res"], h_c)
+        next_pre = _pick_non_aliasing(st["hc_next"], pre_c)
+        next_post = _pick_non_aliasing(st["hc_post"], post_in)
+        next_comb = _pick_non_aliasing(st["hc_comb"], comb_in)
+        x_is_fp32 = 1 if x_in.dtype == torch.float32 else 0
+
+        source, bank, keys, allowed, attn_ptrs, scalars = self._build_args(attn, y_1x6, pos, cursor, graph_tail)
+        hc_tensors = (
+            h_c, pre_c, hc._fn_dual,
+            x_in, post_in, comb_in,
+            res_out, st["hc_tmp"],
+            hc.base, hc._scale_pad, hc.norm,
+            next_pre, next_post, next_comb,
+            kv_c, engram.weight,
+        )
+        hc_ptrs = tuple(None if t is None else t.data_ptr() for t in hc_tensors)
+        hc_scalars = (int(x_is_fp32), float(hc.eps), float(hc.rms_eps), int(hc.rounds))
+        rc = self.fn_hc_engram_comm(*hc_ptrs, *attn_ptrs, *scalars, *hc_scalars, self.rank, *self.win_tuple, self.stream)
+        if rc != 0:
+            raise RuntimeError(f"IndexedAttn.run_fused_hc_engram failed ({rc})")
+        self._finish_shared(attn, source, pos, bank, keys, allowed)
+        return res_out, y_1x6, st["out_f32_16"][:6].unsqueeze(0), next_pre, next_post, next_comb
+
 
 class DraftAttn:
     """3-stage DSpark Draft Attention T=5 MXFP8 runner with fused Stage-0 mHC and inline MTE AllReduce."""
 
     def __init__(self, stages: list, reducer: DirectReduce, so_path: str | Path | None = None):
-        path = Path(so_path or (_BUILD_DIR / "libdraft_attn.so")).resolve(strict=True)
+        path = get_lib_path("libdraft_attn.so", so_path)
         self.lib = ctypes.CDLL(str(path))
         p_void = ctypes.c_void_p
         p_arr = ctypes.POINTER(p_void)

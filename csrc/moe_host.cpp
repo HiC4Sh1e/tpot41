@@ -81,6 +81,12 @@ extern "C" int mega_tp8_launch_comm_bf16(void** ptr, unsigned rows, unsigned ran
 extern "C" int mega_tp8_launch_batch_bf16(void** ptr, unsigned batch, unsigned rank,
                                           float temp, float scale, float eps, float rms,
                                           void** windows, aclrtStream stream);
+extern "C" int mega_tp8_launch_comm_bf16_mx8sh(void** ptr, unsigned rows, unsigned rank,
+                                               float temp, float scale, float eps, float rms,
+                                               void** windows, aclrtStream stream);
+extern "C" int mega_tp8_launch_comm_bf16_mx4direct(void** ptr, unsigned rows, unsigned rank,
+                                                   float temp, float scale, float eps, float rms,
+                                                   void** windows, aclrtStream stream);
 
 namespace {
 std::mutex lock;
@@ -288,6 +294,10 @@ static int dispatch_project_ffn(void** ptr, unsigned rows, unsigned rank,
         CHECK(mega_tp8_launch_comm_exact(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
     } else if (mode == 2) {
         CHECK(mega_tp8_launch_comm_bf16(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
+    } else if (mode == 3) {
+        CHECK(mega_tp8_launch_comm_bf16_mx8sh(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
+    } else if (mode == 4) {
+        CHECK(mega_tp8_launch_comm_bf16_mx4direct(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
     } else {
         CHECK(mega_tp8_launch_comm(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
     }
@@ -321,6 +331,20 @@ extern "C" int project_ffn_tp8_batch_bf16(void** ptr, unsigned batch, unsigned r
     if (batch != 2u && batch != 4u && batch != 8u) return report("invalid target batch", -7);
     std::lock_guard<std::mutex> guard(lock);
     return dispatch_project_ffn(ptr, 6u, rank, temp, scale, eps, rms, stream, 2, batch);
+}
+
+extern "C" int project_ffn_tp8_bf16_mx8sh(void** ptr, unsigned rows, unsigned rank,
+                                          float temp, float scale, float eps, float rms,
+                                          aclrtStream stream) {
+    std::lock_guard<std::mutex> guard(lock);
+    return dispatch_project_ffn(ptr, rows, rank, temp, scale, eps, rms, stream, 3);
+}
+
+extern "C" int project_ffn_tp8_bf16_mx4direct(void** ptr, unsigned rows, unsigned rank,
+                                              float temp, float scale, float eps, float rms,
+                                              aclrtStream stream) {
+    std::lock_guard<std::mutex> guard(lock);
+    return dispatch_project_ffn(ptr, rows, rank, temp, scale, eps, rms, stream, 4);
 }
 
 extern "C" int v41_check() {
