@@ -807,6 +807,12 @@ class TPOTEngine:
         )
         if self._fuse_draft_chain and self.fused_draft_layer is not None:
             self.fused_draft_layer.build_chain()
+        self._fuse_je_draft_chain = (
+            self._fuse_draft_chain
+            and self.fused_draft_layer is not None
+            and self.fused_draft_layer.has_je_chain
+            and os.environ.get("TPOT41_FUSE_JE_DRAFT_CHAIN", "1") == "1"
+        )
         _fuse_pairs = os.environ.get("TPOT41_FUSE_BOOKEND_PAIRS", "0") == "1"
         self._fuse_verifier_seed = (
             os.environ.get("TPOT41_FUSE_VERIFIER_SEED", "1" if _fuse_pairs else "0") == "1"
@@ -917,43 +923,63 @@ class TPOTEngine:
         else:
             self.g_tails.zero_()
 
-    def _graph_step_body(self) -> None:
-        # 1. Fused journal backup + 5-row Draft RoPE slice + owner-routed DSpark ShardedEmbed (8 fused kernels total)
-        dh = self.comm_ops.journal_and_sharded_embed(
-            self.g_draft_ids,
-            self.model.embed,
-            self.journal,
-            self.model.hash.history,
-            self.g_cursor,
-            self.draft.table,
-            self.g_window,
-            T=int(self.g_dummy.size(1)),
-            start_pos=self.start_pos,
-            stop=self.stop_pos,
-            repeat=4,
-            out=self.g_draft_h,
-        )
+    def _graph_step_body(self, pkt_slot: int = 0) -> None:
         dpre = self.g_draft_pre
         dpending = None
-        if self._fuse_draft_chain:
+        if self._fuse_je_draft_chain:
             assert self.fused_draft_layer is not None
-            dh, d_ffn, dpre, dpost, dcomb = self.fused_draft_layer.run_chain(
-                dh, dpre, self.g_window, pending=None
+            # 1. 4-Kernel Fusion: Fused journal backup + RoPE slice + TP8 ShardedEmbed + 3-stage Draft chain
+            dh, d_ffn, dpre, dpost, dcomb = self.fused_draft_layer.run_je_chain(
+                self.g_draft_ids,
+                self.model.embed,
+                self.journal,
+                self.model.hash.history,
+                self.g_cursor,
+                self.draft.table,
+                self.g_window,
+                self.g_draft_h,
+                dpre,
+                T=int(self.g_dummy.size(1)),
+                start_pos=self.start_pos,
+                stop=self.stop_pos,
+                repeat=4,
             )
             dpending = (d_ffn, dpost, dcomb)
         else:
-            for s_idx in range(3):
-                if self._fuse_draft_layer:
-                    assert self.fused_draft_layer is not None
-                    dh, d_ffn, dpre, dpost, dcomb = self.fused_draft_layer(
-                        s_idx, dh, dpre, self.g_window, pending=dpending
-                    )
-                else:
-                    dh, d_attn, dpre, dpost, dcomb = self.draft_attn.forward_hc(
-                        s_idx, dh, dpre, self.g_window, pending=dpending
-                    )
-                    dh, d_ffn, dpre, dpost, dcomb = self.draft_moe(s_idx, dh, d_attn, dpost, dcomb, dpre)
+            # 1. Fused journal backup + 5-row Draft RoPE slice + owner-routed DSpark ShardedEmbed
+            dh = self.comm_ops.journal_and_sharded_embed(
+                self.g_draft_ids,
+                self.model.embed,
+                self.journal,
+                self.model.hash.history,
+                self.g_cursor,
+                self.draft.table,
+                self.g_window,
+                T=int(self.g_dummy.size(1)),
+                start_pos=self.start_pos,
+                stop=self.stop_pos,
+                repeat=4,
+                out=self.g_draft_h,
+            )
+            if self._fuse_draft_chain:
+                assert self.fused_draft_layer is not None
+                dh, d_ffn, dpre, dpost, dcomb = self.fused_draft_layer.run_chain(
+                    dh, dpre, self.g_window, pending=None
+                )
                 dpending = (d_ffn, dpost, dcomb)
+            else:
+                for s_idx in range(3):
+                    if self._fuse_draft_layer:
+                        assert self.fused_draft_layer is not None
+                        dh, d_ffn, dpre, dpost, dcomb = self.fused_draft_layer(
+                            s_idx, dh, dpre, self.g_window, pending=dpending
+                        )
+                    else:
+                        dh, d_attn, dpre, dpost, dcomb = self.draft_attn.forward_hc(
+                            s_idx, dh, dpre, self.g_window, pending=dpending
+                        )
+                        dh, d_ffn, dpre, dpost, dcomb = self.draft_moe(s_idx, dh, d_attn, dpost, dcomb, dpre)
+                    dpending = (d_ffn, dpost, dcomb)
         if self._fuse_draft_tail_input:
             projections, h, pre = self.spec_ops.fused_draft_tail_input(
                 self.draft, self.input_engram, dh, dpending[0], dpending[1], dpending[2], dpre,
@@ -1071,7 +1097,7 @@ class TPOTEngine:
                 h, summed, pre, post, comb = self.target_moe(i, h, attn_out.view(6, 1, 5120), post, comb, pre)
                 pending = (summed, post, comb)
 
-        # 4. Fused Verifier Epilogue + Dynamic MXFP8 DSpark Seed
+        # 4. Fused Verifier Epilogue + Dynamic MXFP8 DSpark Seed (writes directly to g_out_pkt_ring[pkt_slot])
         if self._fuse_verifier_seed:
             self.spec_ops.fused_verifier_seed(
                 self.model,
@@ -1079,10 +1105,10 @@ class TPOTEngine:
                 self.journal,
                 h, pending[0], pending[1], pending[2], pre,
                 self.g_block,
-                self.g_target,
+                self.g_target_ring[pkt_slot],
                 self.g_cursor,
-                self.g_keep,
-                self.g_accepted,
+                self.g_keep_ring[pkt_slot],
+                self.g_accepted_ring[pkt_slot],
                 self.g_token,
                 self.g_words,
                 self.model.hash.history,
@@ -1091,6 +1117,7 @@ class TPOTEngine:
                 self.g_tap.view(1, 6, 3 * 5120),
                 start_pos=self.start_pos,
                 stop=self.stop_pos,
+                prev_cursor_out=self.g_prev_cursor_ring[pkt_slot],
             )
         else:
             prev_cur = self.spec_ops.verifier_epilogue(
@@ -1098,10 +1125,10 @@ class TPOTEngine:
                 self.journal,
                 h, pending[0], pending[1], pending[2], pre,
                 self.g_block,
-                self.g_target,
+                self.g_target_ring[pkt_slot],
                 self.g_cursor,
-                self.g_keep,
-                self.g_accepted,
+                self.g_keep_ring[pkt_slot],
+                self.g_accepted_ring[pkt_slot],
                 self.g_token,
                 self.g_words,
                 self.model.hash.history,
@@ -1109,12 +1136,13 @@ class TPOTEngine:
                 self.g_tails,
                 start_pos=self.start_pos,
                 stop=self.stop_pos,
+                prev_cursor_out=self.g_prev_cursor_ring[pkt_slot],
             )
             self.spec_ops.seed_dynamic(
                 self.draft,
                 self.g_tap.view(1, 6, 3 * 5120),
                 prev_cur,
-                self.g_keep,
+                self.g_keep_ring[pkt_slot],
                 start_pos=self.start_pos,
                 stop=self.stop_pos,
             )
@@ -1129,11 +1157,15 @@ class TPOTEngine:
         self.g_token.copy_(self.base_anchor)
         self.g_draft_h = torch.empty((5, 1, 4, 5120), dtype=torch.bfloat16, device=dev)
         self.g_words = torch.empty((1, self.stop_pos - self.start_pos), dtype=torch.int64, device=dev)
-        # Single 80-byte packet combining [cursor, keep, accepted] (3x int32) + [target_0..5] (6x int64)
-        self.g_out_pkt = torch.zeros((10,), dtype=torch.int64, device=dev)
-        self.g_ctrl = self.g_out_pkt[:2].view(torch.int32)[:3]
-        self.g_cursor, self.g_keep, self.g_accepted = self.g_ctrl.split(1)
-        self.g_target = self.g_out_pkt[4:].view(1, 6)
+        # Persistent device cursor + 2-slot ping-pong 80B packet ring [prev_cursor, keep, accepted] + [target_0..5]
+        # Eliminates inter-replay D2D copy on self.stream while remaining 100% formally race-free with d2h_stream!
+        self.g_cursor = torch.zeros((1,), dtype=torch.int32, device=dev)
+        self.g_out_pkt_ring = torch.zeros((2, 10), dtype=torch.int64, device=dev)
+        self.g_ctrl_ring = [self.g_out_pkt_ring[s, :2].view(torch.int32)[:3] for s in range(2)]
+        self.g_prev_cursor_ring = [c[0:1] for c in self.g_ctrl_ring]
+        self.g_keep_ring = [c[1:2] for c in self.g_ctrl_ring]
+        self.g_accepted_ring = [c[2:3] for c in self.g_ctrl_ring]
+        self.g_target_ring = [self.g_out_pkt_ring[s, 4:].view(1, 6) for s in range(2)]
         self.g_tails = torch.zeros((3, 1, 1, 5120), dtype=torch.bfloat16, device=dev)
         self.g_window = torch.empty((5, 2, 32), dtype=torch.float32, device=dev)
         self.g_dummy = self.g_words[:, :6]
@@ -1144,7 +1176,6 @@ class TPOTEngine:
 
         # 2-slot async D2H pipeline to overlap UTF-8 BPE decode + TCP streaming 100% with next NPUGraph step
         self.d2h_stream = torch.npu.Stream(device=dev)
-        self.g_pkt_ring = torch.zeros((2, 10), dtype=torch.int64, device=dev)
         self.g_pkt_cpu = torch.zeros((2, 10), dtype=torch.int64, pin_memory=True)
         self.g_pkt_ready = [torch.npu.Event(), torch.npu.Event()]
         self.g_pkt_copied = [torch.npu.Event(), torch.npu.Event()]
@@ -1165,20 +1196,22 @@ class TPOTEngine:
         # 1. Eager warmup on self.stream
         self._restore_base_1024()
         self._seed_graph_state(BASE_POS, self.base_anchor)
-        self._graph_step_body()
+        self._graph_step_body(pkt_slot=0)
         self.stream.synchronize()
         dist.barrier()
         torch.npu.synchronize()
         reset_after_trial()
 
-        # 2. Capture NPUGraph
-        self.npu_graph = torch.npu.NPUGraph()
-        self._seed_graph_state(BASE_POS, self.base_anchor)
-        torch.npu.synchronize()
-        with torch.npu.graph(self.npu_graph, stream=self.stream):
-            self._graph_step_body()
-        self.stream.synchronize()
-        reset_after_trial()
+        # 2. Capture 2 alternating NPUGraphs writing g_out_pkt_ring[0] and g_out_pkt_ring[1]
+        self.npu_graphs = [torch.npu.NPUGraph(), torch.npu.NPUGraph()]
+        for slot in range(2):
+            self._seed_graph_state(BASE_POS, self.base_anchor)
+            torch.npu.synchronize()
+            with torch.npu.graph(self.npu_graphs[slot], stream=self.stream):
+                self._graph_step_body(pkt_slot=slot)
+            self.stream.synchronize()
+            reset_after_trial()
+        self.npu_graph = self.npu_graphs[0]
         self.reducer.check()
 
     def encode_turn(self, user_text: str, *, thinking: bool = False) -> list[int]:
@@ -1241,12 +1274,11 @@ class TPOTEngine:
             slot = write_idx & 1
             write_idx += 1
             with torch.npu.stream(self.stream):
-                self.npu_graph.replay()
-                self.g_pkt_ring[slot].copy_(self.g_out_pkt)
+                self.npu_graphs[slot].replay()
                 self.g_pkt_ready[slot].record(self.stream)
             with torch.npu.stream(self.d2h_stream):
                 self.d2h_stream.wait_event(self.g_pkt_ready[slot])
-                self.g_pkt_cpu[slot].copy_(self.g_pkt_ring[slot], non_blocking=True)
+                self.g_pkt_cpu[slot].copy_(self.g_out_pkt_ring[slot], non_blocking=True)
                 self.g_pkt_copied[slot].record(self.d2h_stream)
 
         torch.npu.synchronize()
@@ -1266,7 +1298,8 @@ class TPOTEngine:
             t_prev = t_now
 
             pkt_cpu = self.g_pkt_cpu[rslot]
-            new_pos, n_keep, n_acc = pkt_cpu[:2].view(torch.int32)[:3].tolist()
+            prev_pos, n_keep, n_acc = pkt_cpu[:2].view(torch.int32)[:3].tolist()
+            new_pos = prev_pos + n_keep
             rounds += 1
             round_lats_ms.append(dt_ms)
             batch_ids = pkt_cpu[4 : 4 + n_keep].tolist()

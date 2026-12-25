@@ -733,6 +733,10 @@ class FusedDraftLayer:
         self.fn_chain_local = getattr(self.lib, "ag_run_fused_draft_chain_mx4direct", None)
         self.fn_chain_comm = getattr(self.lib, "ag_run_fused_draft_chain_mx4direct_comm", None)
         self.fn_chain_comm_bf16 = getattr(self.lib, "ag_run_fused_draft_chain_mx4direct_comm_bf16", None)
+        self.fn_je_chain_local = getattr(self.lib, "ag_run_fused_je_draft_chain_mx4direct", None)
+        self.fn_je_chain_comm = getattr(self.lib, "ag_run_fused_je_draft_chain_mx4direct_comm", None)
+        self.fn_je_chain_comm_bf16 = getattr(self.lib, "ag_run_fused_je_draft_chain_mx4direct_comm_bf16", None)
+        self.has_je_chain = self.fn_je_chain_local is not None
 
         self.fn_local.argtypes = _FUSED_DRAFT_COMMON_ARGTYPES + [p]
         self.fn_local.restype = ctypes.c_int
@@ -751,6 +755,23 @@ class FusedDraftLayer:
             self.fn_chain_comm.restype = ctypes.c_int
             self.fn_chain_comm_bf16.argtypes = draft_chain_argtypes + [ctypes.POINTER(p), p]
             self.fn_chain_comm_bf16.restype = ctypes.c_int
+
+        if self.fn_je_chain_local is not None:
+            u32, f32 = ctypes.c_uint, ctypes.c_float
+            je_chain_argtypes = [
+                p, p, u32,       # je_desc, desc_chain, num_stages
+                p, p, p,         # h_in, pre_in, rope_table
+                u32, u32, u32,   # rows, hc_rounds, rank
+                f32, f32, f32,   # attn_eps, attn_hc_eps, attn_hc_rms_eps
+                f32, f32, f32, f32,  # moe_temp, moe_scale, moe_hc_eps, moe_hc_rms_eps
+            ]
+            self.fn_je_chain_local.argtypes = je_chain_argtypes + [p]
+            self.fn_je_chain_local.restype = ctypes.c_int
+            self.fn_je_chain_comm.argtypes = je_chain_argtypes + [ctypes.POINTER(p), p]
+            self.fn_je_chain_comm.restype = ctypes.c_int
+            self.fn_je_chain_comm_bf16.argtypes = je_chain_argtypes + [ctypes.POINTER(p), p]
+            self.fn_je_chain_comm_bf16.restype = ctypes.c_int
+        self._je_desc_cache: dict[tuple[int, ...], torch.Tensor] = {}
 
         self.bf16_wire = bool(bf16_wire)
         if reducer is not None:
@@ -951,6 +972,90 @@ class FusedDraftLayer:
             rc = self.fn_chain_comm(*common, self.windows, self.stream)
         if rc != 0:
             raise RuntimeError(f"FusedDraftLayer.run_chain failed (rc={rc})")
+        return (
+            st_last.moe_res,
+            st_last.moe_out.view(5, 1, D),
+            st_last.moe_next_pre,
+            st_last.moe_next_post,
+            st_last.moe_next_comb,
+        )
+
+    def run_je_chain(
+        self,
+        ids: torch.Tensor,
+        shard_embed: torch.Tensor,
+        journal,
+        history: torch.Tensor,
+        cursor: torch.Tensor,
+        rope_table: torch.Tensor,
+        rope_window: torch.Tensor,
+        h: torch.Tensor,
+        pre: torch.Tensor,
+        *,
+        T: int = 6,
+        start_pos: int,
+        stop: int,
+        repeat: int = 4,
+    ):
+        """Run fused 1_journal_embed + 3-stage DSpark Draft chain in a single kernel launch."""
+        if not hasattr(self, "_desc_chain"):
+            self.build_chain()
+        ids_c = ids.contiguous()
+        rows_per_rank, dim = shard_embed.shape
+        num_tokens = int(ids_c.numel())
+        entries = (
+            ids_c.data_ptr(),
+            shard_embed.data_ptr(),
+            journal.rings.data_ptr(),
+            journal.bank.data_ptr(),
+            journal.log.data_ptr(),
+            history.data_ptr(),
+            journal.history.data_ptr(),
+            cursor.data_ptr(),
+            rope_table.data_ptr(),
+            rope_window.data_ptr(),
+            num_tokens | (int(rows_per_rank) << 32),
+            int(dim) | (int(repeat) << 32),
+            int(T) | (int(journal.cap) << 32),
+            int(start_pos) | (int(stop) << 32),
+            0,
+            0,
+        )
+        je_desc = self._je_desc_cache.get(entries)
+        if je_desc is None:
+            je_desc = _alloc_desc_64b_n(list(entries), 16, h.device)
+            self._je_desc_cache[entries] = je_desc
+
+        st0 = self.stage_states[0]
+        st_last = self.stage_states[-1]
+        h_c, pre_c = h.contiguous(), pre.contiguous()
+        stream = int(torch.npu.current_stream(h_c.device).npu_stream)
+        common = (
+            je_desc.data_ptr(),
+            self._desc_chain.data_ptr(),
+            int(len(self.stage_states)),
+            h_c.data_ptr(),
+            pre_c.data_ptr(),
+            rope_window.data_ptr(),
+            num_tokens,
+            int(st0.hc_rounds),
+            int(self.rank),
+            st0.attn_eps,
+            st0.attn_hc_eps,
+            st0.attn_hc_rms_eps,
+            st0.moe_temp,
+            st0.moe_scale,
+            st0.moe_hc_eps,
+            st0.moe_hc_rms_eps,
+        )
+        if self.windows is None:
+            rc = self.fn_je_chain_local(*common, stream)
+        elif self.bf16_wire:
+            rc = self.fn_je_chain_comm_bf16(*common, self.windows, stream)
+        else:
+            rc = self.fn_je_chain_comm(*common, self.windows, stream)
+        if rc != 0:
+            raise RuntimeError(f"FusedDraftLayer.run_je_chain failed (rc={rc})")
         return (
             st_last.moe_res,
             st_last.moe_out.view(5, 1, D),

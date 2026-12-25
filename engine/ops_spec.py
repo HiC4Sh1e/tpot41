@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import torch
@@ -58,6 +59,45 @@ def pack_head_mx8(weight: torch.Tensor, tn: int = 32) -> tuple[torch.Tensor, tor
     nt, kt, n16 = n_pad // tn, k // 256, tn // 16
     b_mx = raw.reshape(nt, n16, 16, kt, 8, 32).permute(0, 3, 4, 1, 2, 5).contiguous().view(nt, kt * tn * 256)
     sb_mx = scales.reshape(nt, n16, 16, kt, 4, 2).permute(0, 3, 1, 4, 2, 5).contiguous().view(nt, kt * (tn * 256) // 32)
+    packed = torch.cat([sb_mx, b_mx], dim=1).to(dev).contiguous()
+    return packed, packed[:, : sb_mx.size(1)]
+
+
+@torch.no_grad()
+def quantize_e2m1_e8m0(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    y = x.float().contiguous().unflatten(-1, (-1, 32))
+    mag = y.abs()
+    peak = mag.amax(-1, keepdim=True).clamp_min_(1.0e-10)
+    p_div6 = (peak * 0.1666666567325592).view(torch.int32)
+    exps = ((p_div6 + 0x7FFFFF) >> 23).clamp(1, 254)
+    inv_s = ((254 - exps) << 23).view(torch.float32)
+    u = mag * inv_s
+    c = torch.zeros_like(u, dtype=torch.uint8)
+    for thresh, val in ((0.25, 1), (0.75, 2), (1.25, 3), (1.75, 4), (2.50, 5), (3.50, 6), (5.00, 7)):
+        c = torch.where(u >= thresh, torch.tensor(val, dtype=torch.uint8), c)
+    sgn = ((y.view(torch.int32) >> 28) & 8).to(torch.uint8)
+    nib = (c | sgn).reshape(x.shape[0], x.shape[1] // 2, 2)
+    packed = (nib[..., 0] | (nib[..., 1] << 4)).contiguous()
+    return packed, exps.squeeze(-1).to(torch.uint8).contiguous()
+
+
+@torch.no_grad()
+def pack_head_mx4(weight: torch.Tensor, tn: int = 32, tk: int = 512) -> tuple[torch.Tensor, torch.Tensor]:
+    dev = weight.device
+    n, k = weight.shape
+    n_pad = ((n + tn - 1) // tn) * tn
+    w_pad = weight.cpu().float().contiguous()
+    if n_pad != n:
+        w_pad = torch.cat([w_pad, torch.zeros((n_pad - n, k), dtype=torch.float32)], dim=0)
+    raw, scales = quantize_e2m1_e8m0(w_pad)
+    nt, steps, kblks, n16 = n_pad // tn, k // tk, tk // 64, tn // 16
+    b_mx = raw.reshape(nt, tn, steps, kblks, 32).permute(0, 2, 3, 1, 4).contiguous().view(nt, steps * tn * tk // 2)
+    sb_mx = (
+        scales.reshape(nt, n16, 16, steps, kblks, 2)
+        .permute(0, 3, 1, 4, 2, 5)
+        .contiguous()
+        .view(nt, steps * (tn * tk) // 32)
+    )
     packed = torch.cat([sb_mx, b_mx], dim=1).to(dev).contiguous()
     return packed, packed[:, : sb_mx.size(1)]
 
@@ -242,8 +282,12 @@ class SpecOps:
         self.prev_cursor = torch.zeros((1,), dtype=torch.int32, device=dev)
         self._fused_pairs_lib = None
 
-        # Pack MXFP8 head + BF16 Markov head + MXFP8 DSpark seed weights once
-        self.head_b_mx, self.head_sb_mx = pack_head_mx8(model.head)
+        # Pack K1-MXFP4 (default) or MXFP8 head + BF16 Markov head + MXFP8 DSpark seed weights once
+        self.use_head_mx4 = os.environ.get("TPOT41_HEAD_MX4", "1") == "1"
+        if self.use_head_mx4:
+            self.head_b_mx, self.head_sb_mx = pack_head_mx4(model.head)
+        else:
+            self.head_b_mx, self.head_sb_mx = pack_head_mx8(model.head)
         mh = draft.markov_head
         self.markov_head_bf16 = torch.zeros((16384, 256), dtype=torch.bfloat16, device=dev)
         self.markov_head_bf16[: mh.size(0)].copy_(mh.to(torch.bfloat16))
@@ -369,7 +413,9 @@ class SpecOps:
         *,
         start_pos: int,
         stop: int,
+        prev_cursor_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        prev_cur = self.prev_cursor if prev_cursor_out is None else prev_cursor_out
         n_vocab = int(model.head.size(0))
         x_is_fp32 = 1 if x.dtype == torch.float32 else 0
         x2, x8, x14 = (t.contiguous() for t in pair_inputs)
@@ -382,7 +428,7 @@ class SpecOps:
             block.contiguous().data_ptr(), target_buf.data_ptr(),
             0, 0, 0,
             cursor.data_ptr(), keep.data_ptr(), accepted.data_ptr(),
-            0, self.prev_cursor.data_ptr(),
+            0, prev_cur.data_ptr(),
             journal.rings.data_ptr(), journal.bank.data_ptr(), journal.log.data_ptr(),
             history.data_ptr(), journal.history.data_ptr(), journal.table.data_ptr(),
             x2.data_ptr(), x8.data_ptr(), x14.data_ptr(), tails.data_ptr(),
@@ -395,7 +441,7 @@ class SpecOps:
         )
         if rc != 0:
             raise RuntimeError(f"run_ag_verifier_epilogue_mte failed ({rc})")
-        return self.prev_cursor
+        return prev_cur
 
     def seed_dynamic(self, draft, hidden: torch.Tensor, prev_cursor: torch.Tensor, keep: torch.Tensor, *, start_pos: int, stop: int) -> None:
         st = self.seed_scratch
@@ -459,7 +505,9 @@ class SpecOps:
         *,
         start_pos: int,
         stop: int,
+        prev_cursor_out: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        prev_cur = self.prev_cursor if prev_cursor_out is None else prev_cursor_out
         lib = self._get_fused_pairs_lib()
         st = self.seed_scratch
         n_vocab = int(model.head.size(0))
@@ -474,7 +522,7 @@ class SpecOps:
             block.contiguous().data_ptr(), target_buf.data_ptr(),
             0, 0, 0,
             cursor.data_ptr(), keep.data_ptr(), accepted.data_ptr(),
-            0, self.prev_cursor.data_ptr(),
+            0, prev_cur.data_ptr(),
             journal.rings.data_ptr(), journal.bank.data_ptr(), journal.log.data_ptr(),
             history.data_ptr(), journal.history.data_ptr(), journal.table.data_ptr(),
             x2.data_ptr(), x8.data_ptr(), x14.data_ptr(), tails.data_ptr(),
@@ -494,7 +542,7 @@ class SpecOps:
         )
         if rc != 0:
             raise RuntimeError(f"run_ag_fused_verifier_seed_mte failed ({rc})")
-        return self.prev_cursor
+        return prev_cur
 
     def fused_draft_tail_input(
         self,

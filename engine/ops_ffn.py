@@ -77,11 +77,16 @@ def shard_shared(up: torch.Tensor, down: torch.Tensor, rank: int) -> tuple[torch
 
 
 @torch.no_grad()
-def pack_shared_mxfp8(shup: torch.Tensor, shdown: torch.Tensor, dev: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize & NZ-pack shup [576, 5120] (TN=32, TK=256) and shdown [5120, 288] (TN=160, TK=128) to MXFP8."""
+def pack_shared_mxfp8(
+    shup: torch.Tensor, shdown: torch.Tensor, dev: torch.device, *, shup_tk: int = 256
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize & NZ-pack shup [576, 5120] (TN=32, TK=256|512) and shdown [5120, 288] (TN=160, TK=128) to MXFP8."""
     raw_u, sc_u = quantize_e4m3_e8m0(shup.cpu())
-    bu = raw_u.reshape(18, 2, 16, 20, 8, 32).permute(0, 3, 4, 1, 2, 5).contiguous()
-    sbu = sc_u.reshape(18, 2, 16, 20, 4, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
+    steps = 5120 // shup_tk
+    k32 = shup_tk // 32
+    k64 = shup_tk // 64
+    bu = raw_u.reshape(18, 2, 16, steps, k32, 32).permute(0, 3, 4, 1, 2, 5).contiguous()
+    sbu = sc_u.reshape(18, 2, 16, steps, k64, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
     shup_mx = torch.cat([bu.reshape(-1), sbu.reshape(-1)], dim=0).to(dev).contiguous()
 
     w_pad = F.pad(shdown.cpu(), (0, 96))  # [5120, 384]
@@ -91,6 +96,51 @@ def pack_shared_mxfp8(shup: torch.Tensor, shdown: torch.Tensor, dev: torch.devic
     sbd = sc_d.reshape(32, 10, 16, 3, 2, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
     shdown_mx = torch.cat([bd.reshape(-1), sbd.reshape(-1)], dim=0).to(dev).contiguous()
     return shup_mx, shdown_mx
+
+
+@torch.no_grad()
+def quantize_e2m1_e8m0_ffn(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize [N, K] tensor (K % 32 == 0) to K1-MXFP4 (fp4x2_e2m1_t + e8m0)."""
+    w = weight.float().contiguous()
+    n, k = w.shape
+    blocks = w.view(n, k // 32, 32)
+    peaks = blocks.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
+    p_div6 = peaks * 0.1666666567325592
+    exps = ((p_div6.view(torch.int32) + 0x7FFFFF) >> 23).clamp(1, 254)
+    inv_s = ((254 - exps) << 23).to(torch.int32).view(torch.float32)
+    u = blocks.abs() * inv_s
+    c = torch.zeros_like(u, dtype=torch.uint8)
+    c = torch.where(u >= 0.25, torch.tensor(1, dtype=torch.uint8), c)
+    c = torch.where(u >= 0.75, torch.tensor(2, dtype=torch.uint8), c)
+    c = torch.where(u >= 1.25, torch.tensor(3, dtype=torch.uint8), c)
+    c = torch.where(u >= 1.75, torch.tensor(4, dtype=torch.uint8), c)
+    c = torch.where(u >= 2.50, torch.tensor(5, dtype=torch.uint8), c)
+    c = torch.where(u >= 3.50, torch.tensor(6, dtype=torch.uint8), c)
+    c = torch.where(u >= 5.00, torch.tensor(7, dtype=torch.uint8), c)
+    sgn = (blocks < 0).to(torch.uint8) << 3
+    nib = (c | sgn).view(n, k // 2, 2)
+    packed = (nib[..., 0] | (nib[..., 1] << 4)).contiguous()
+    return packed, exps.squeeze(-1).to(torch.uint8).contiguous()
+
+
+@torch.no_grad()
+def pack_shared_mxfp4_shup(shup: torch.Tensor, dev: torch.device) -> torch.Tensor:
+    """Quantize & NZ-pack shup [576, 5120] (18 x TN=32, 10 x TK=512) to K1-MXFP4."""
+    raw, sc = quantize_e2m1_e8m0_ffn(shup.cpu())
+    b_mx = raw.reshape(18, 32, 10, 8, 32).permute(0, 2, 3, 1, 4).contiguous()
+    sb_mx = sc.reshape(18, 2, 16, 10, 8, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
+    return torch.cat([b_mx.reshape(-1), sb_mx.reshape(-1)], dim=0).to(dev).contiguous()
+
+
+@torch.no_grad()
+def pack_gate_mxfp8(gate: torch.Tensor, dev: torch.device) -> torch.Tensor:
+    """Quantize & NZ-pack moe_gate [384, 5120] into 10x(TN=32,TK=256) + 4x(TN=16,TK=256) MXFP8 panels."""
+    raw_g, sc_g = quantize_e4m3_e8m0(gate.cpu())
+    bm = raw_g[:320].reshape(10, 2, 16, 20, 8, 32).permute(0, 3, 4, 1, 2, 5).contiguous()
+    bt = raw_g[320:].reshape(4, 1, 16, 20, 8, 32).permute(0, 3, 4, 1, 2, 5).contiguous()
+    sbm = sc_g[:320].reshape(10, 2, 16, 20, 4, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
+    sbt = sc_g[320:].reshape(4, 1, 16, 20, 4, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
+    return torch.cat([bm.reshape(-1), bt.reshape(-1), sbm.reshape(-1), sbt.reshape(-1)], dim=0).to(dev).contiguous()
 
 
 def nd_to_mx80(w: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -388,7 +438,13 @@ class TargetMoE:
         path = get_lib_path("libmoe.so", so_path)
         self.lib = ctypes.CDLL(str(path))
         self.use_mx4_direct = os.environ.get("TPOT41_MOE_MX4_DIRECT", "0") == "1"
-        self.use_mx8_shared = (not self.use_mx4_direct) and (os.environ.get("TPOT41_MOE_MX8_SHARED", "0") == "1")
+        self.use_mx8_shared = os.environ.get("TPOT41_MOE_MX8_SHARED", "1" if self.use_mx4_direct else "0") == "1"
+        self.use_mx4_shup = (
+            self.use_mx4_direct and self.use_mx8_shared and (os.environ.get("TPOT41_MOE_MX4_SHUP", "1") == "1")
+        )
+        self.use_mx8_gate = self.use_mx4_direct and self.use_mx8_shared and (
+            os.environ.get("TPOT41_MOE_MX8_GATE", "0") == "1"
+        )
         if self.use_mx4_direct:
             self.fn = self.lib.project_ffn_tp8_bf16_mx4direct
         elif self.use_mx8_shared:
@@ -414,11 +470,17 @@ class TargetMoE:
             m.up = m.down = None
 
             shup, shdown = shard_shared(m.shared13, m.shared2, self.rank)
-            if self.use_mx8_shared:
-                shup, shdown = pack_shared_mxfp8(shup, shdown, dev)
+            if self.use_mx4_shup:
+                _, shdown = pack_shared_mxfp8(shup, shdown, dev, shup_tk=512)
+                shup = pack_shared_mxfp4_shup(shup, dev)
+            elif self.use_mx8_shared:
+                shup, shdown = pack_shared_mxfp8(shup, shdown, dev, shup_tk=512 if self.use_mx4_direct else 256)
             m.shared13 = m.shared2 = None
 
-            gate = m.gate.to(BF).contiguous()
+            if getattr(self, "use_mx8_gate", False):
+                gate = pack_gate_mxfp8(m.gate, dev)
+            else:
+                gate = m.gate.to(BF).contiguous()
             m.gate = None
             bias = _alloc_aligned((768,), FP, dev, 64)
             bias.zero_()
@@ -434,7 +496,7 @@ class TargetMoE:
                 sb=sb,
                 db=db,
                 dsb=dsb,
-                fn=hc.fn,
+                fn=(hc.fn.to(BF).contiguous() if self.use_mx4_direct else hc.fn),
                 base=hc.base,
                 scale=hc.scale,
                 norm=hc.norm,
@@ -445,11 +507,25 @@ class TargetMoE:
                     continue
                 if self.use_mx4_direct and key == "sa":
                     shape = (2, D // 256, 128)
+                elif self.use_mx4_direct and self.use_mx8_shared and key == "xq":
+                    dtype, shape = U8, (81920 + 2560,)
+                elif self.use_mx4_shup and key == "shared_up":
+                    shape = (12, 2 * (H // 8))
+                elif self.use_mx4_direct and self.use_mx8_shared and key == "mid":
+                    dtype, shape = U8, (6144 + 192,)
                 buf = _alloc_aligned(shape, dtype, dev, 64 if key == "ids" else 32)
                 if key in ("a", "da"):
                     buf.zero_()
                 elif key in ("sa", "dsa"):
                     buf.fill_(127)
+                elif self.use_mx4_direct and self.use_mx8_shared and key == "xq":
+                    buf[:81920].zero_()
+                    buf[81920:].fill_(127)
+                elif self.use_mx4_shup and key == "shared_up":
+                    shape = (12, 2 * (H // 8))
+                elif self.use_mx4_direct and self.use_mx8_shared and key == "mid":
+                    buf[:6144].zero_()
+                    buf[6144:].fill_(127)
                 v[key] = buf
 
             ptrs = (ctypes.c_void_p * 39)()
@@ -647,7 +723,10 @@ class DraftMoE:
 
             shup, shdown = shard_shared(m.shared13, m.shared2, self.rank)
             m.shared13 = m.shared2 = None
-            gate = m.gate.to(BF).contiguous()
+            if getattr(self, "use_mx8_gate", False):
+                gate = pack_gate_mxfp8(m.gate, dev)
+            else:
+                gate = m.gate.to(BF).contiguous()
             m.gate = None
             bias = _alloc_aligned((128,), FP, dev, 64)
             bias.copy_(m.bias.float())
