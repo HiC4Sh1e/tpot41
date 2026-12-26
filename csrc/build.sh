@@ -127,7 +127,9 @@ build_one() {
     local so="$OUT/lib${name}.so"
     local log="$OUT/${name}.log"
     local op_flags_str
-    op_flags_str="$(resolve_op_flags "$name")"
+    local profile="${name%_rows}"
+    profile="${profile%_keys}"
+    op_flags_str="$(resolve_op_flags "${profile%_probe}")"
     # shellcheck disable=SC2206
     local op_flags=($op_flags_str)
     if "$CC" "${COMMON_FLAGS[@]}" "${op_flags[@]}" "${ASC_INC[@]}" "$@" -o "$so.tmp" >"$log" 2>&1 && [[ -s "$so.tmp" ]]; then
@@ -142,6 +144,11 @@ build_one() {
 }
 
 pids=()
+if [[ "${TPOT41_BUILD_KEYS:-0}" == 1 ]]; then
+    build_one fused_target_40l_keys -DTPOT41_CANDIDATE_KEYS=1 "${MTE_FLAGS[@]}" "$DIR/fused_target_40l.asc" "${ACL_LIBS[@]}" & pids+=($!)
+    build_one fused_target_40l_probe -DTPOT41_CANDIDATE_KEYS=1 -DTPOT41_CANDIDATE_CLOCK=1 "${MTE_FLAGS[@]}" "$DIR/fused_target_40l.asc" "${ACL_LIBS[@]}" & pids+=($!)
+    build_one fused_target_40l_rows -DTPOT41_FUSED_ROWS=1 "${MTE_FLAGS[@]}" "$DIR/fused_target_40l.asc" "${ACL_LIBS[@]}" & pids+=($!)
+fi
 build_one moe          "${MTE_FLAGS[@]}" "$DIR/moe_host.cpp" "$DIR/moe.asc" "${HCCL_LIBS[@]}" & pids+=($!)
 build_one draft_ffn    "${MTE_FLAGS[@]}" "$DIR/draft_ffn_host.cpp" "$DIR/draft_ffn.asc" "${HCCL_LIBS[@]}" & pids+=($!)
 build_one input        "${MTE_FLAGS[@]}" "$DIR/input_host.cpp" "$DIR/input.asc" "${HCCL_LIBS[@]}" & pids+=($!)

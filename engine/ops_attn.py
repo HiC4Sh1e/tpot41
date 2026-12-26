@@ -328,7 +328,9 @@ class IndexedAttn:
         shared_score_scratch = torch.empty((32, 2, 192, 64), device=dev, dtype=torch.float32)
         shared_codes = torch.empty((6, max_codes_pad), device=dev, dtype=torch.int32)
         shared_hist_gm = torch.empty((6, 10, 544), device=dev, dtype=torch.int32)
-        shared_meta_gm = torch.empty((6, 66048), device=dev, dtype=torch.int32)
+        if max_seq > (66560 - 448) * 8:
+            raise ValueError("indexed metadata capacity exceeded")
+        shared_meta_gm = torch.empty((6, 66560), device=dev, dtype=torch.int32)
         shared_allowed = torch.empty((6, max_codes_pad // 8), device=dev, dtype=torch.int32)
 
         for dec_layer in layers:

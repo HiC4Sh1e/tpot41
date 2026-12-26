@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ctypes
 import struct
+import os
 from pathlib import Path
 from types import SimpleNamespace
 import torch
@@ -1115,10 +1116,32 @@ class FusedTarget40L:
         fused_indexed_moe: FusedIndexedMoE | None = None,
         bf16_wire: bool = True,
         so_path: str | Path | None = None,
+        candidate: str = "off",
+        candidate_threshold: int = 65536,
+        candidate_clock: bool = False,
     ):
         if not bool(getattr(target_moe, "use_mx4_direct", False)):
             raise RuntimeError("FusedTarget40L requires TargetMoE with TPOT41_MOE_MX4_DIRECT=1")
-        path = get_lib_path("libfused_target_40l.so", so_path)
+        self.row_split = os.environ.get("TPOT41_FUSE_TARGET_ROWS", "0") == "1"
+        if self.row_split:
+            if reducer is None or so_path is not None:
+                raise ValueError("row exchange requires TP8 and the dedicated 40-layer library")
+            if reducer._lib.v41_pair_init() != 0:
+                raise RuntimeError("cannot reserve the TP8 row exchange window")
+            torch.distributed.barrier()
+        name = "libfused_target_40l_rows.so" if self.row_split else "libfused_target_40l.so"
+        self.candidate = candidate
+        self.key_ws = None
+        key_end = {"off": 0, "l24": 24, "shared": 36}.get(candidate)
+        if key_end is None:
+            raise ValueError("unknown candidate mode")
+        if key_end or candidate_clock:
+            if self.row_split or reducer is None or so_path is not None or len(layers) != 40:
+                raise ValueError("candidate keys require the dedicated TP8 single-slot target")
+            if not 65536 <= candidate_threshold <= 526336:
+                raise ValueError("unsupported candidate gate")
+            name = "libfused_target_40l_probe.so" if candidate_clock else "libfused_target_40l_keys.so"
+        path = get_lib_path(name, so_path)
         self.lib = ctypes.CDLL(str(path))
         p = ctypes.c_void_p
 
@@ -1153,6 +1176,29 @@ class FusedTarget40L:
             if fused_indexed_moe is not None
             else FusedIndexedMoE(layers, indexed_attn, target_moe, reducer, bf16_wire=bf16_wire)
         )
+
+        ext = (0, 0, 0, 0)
+        if key_end or candidate_clock:
+            if self.lib.tp41_candidate_abi() != (202 if candidate_clock else 201):
+                raise RuntimeError("incompatible key workspace ABI")
+            indexed = self._indexed.layer_states
+            if set(indexed) != {2, 8, 14, 20, 24, 28, 32, 36}:
+                raise ValueError("unexpected DS41 index layers")
+            ref = indexed[20]
+            if (ref.keys.dtype != torch.bfloat16 or not ref.keys.is_contiguous()
+                    or ref.keys.shape[-1] != 128 or not 102400 <= ref.pad <= 527360
+                    or ref.allowed is None or ref.allowed.dtype != torch.int32):
+                raise ValueError("unexpected L20 layout")
+            for l in (24, 28, 32, 36):
+                state = indexed[l]
+                if (state.source != 0 or state.pad != ref.pad
+                        or state.allowed.data_ptr() != ref.allowed.data_ptr()
+                        or state.keys.data_ptr() != ref.keys.data_ptr()):
+                    raise ValueError("consumer does not share the L20 bank")
+            size = (29 << 20) + (8 * 6 * 527360 * 4 if candidate_clock else 0)
+            self.key_ws = torch.empty(size, device=ref.keys.device, dtype=torch.uint8)
+            ptr = self.key_ws.data_ptr()
+            ext = ptr & 0xffffffff, ptr >> 32, key_end, candidate_threshold
 
         self.num_layers = len(layers)
         tail_map = {2: 0, 8: 1, 14: 2}
@@ -1208,7 +1254,7 @@ class FusedTarget40L:
                     tap_offset,
                     tail_idx,
                     engram_idx,
-                    0, 0, 0, 0,
+                    *ext,
                 )
             )
 

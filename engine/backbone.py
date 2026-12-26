@@ -15,6 +15,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from tokenizers import Regex, Tokenizer, models, normalizers as norm
 
+from .candidate_prefill import candidate_scores
 from .checkpoint import Checkpoint, load_config
 from .comm import CommOps, DirectReduce, WORLD
 from .ops_attn import DraftAttn, IndexedAttn, NormalAttn
@@ -469,16 +470,23 @@ class Attention:
         limits = torch.arange(pos + 1, pos + t + 1, device=x.device).view(1, t, 1) // self.r
         ids = torch.arange(width, device=x.device)
         chosen, candidates = [], []
+        sparse = (getattr(self, "candidate_prefill", False) and b == 1 and t == 128
+                  and use_blocks and self.r == 1 and self.layer in (24, 28, 32, 36)
+                  and width >= 65536 and block == 8 and width % block == 0 and rows <= 16)
         for lo in range(0, t, rows):
             hi = min(t, lo + rows)
             visible = limits[:, lo:hi]
-            dot = torch.bmm(q[:, lo:hi].flatten(1, 2), keys.transpose(1, 2))
-            scores = (dot.relu_().view(b, hi - lo, h, width) * gain[:, lo:hi, :, None]).sum(2)
+            if sparse:
+                scores = candidate_scores(q[:, lo:hi], keys, gain[:, lo:hi],
+                                          self.shared["candidate_blocks"][:, lo:hi], block)
+            else:
+                dot = torch.bmm(q[:, lo:hi].flatten(1, 2), keys.transpose(1, 2))
+                scores = (dot.relu_().view(b, hi - lo, h, width) * gain[:, lo:hi, :, None]).sum(2)
             if t > 1:
                 scores.masked_fill_(ids >= visible, -torch.inf)
             if use_blocks and self.layer == c.candidate_source_layer:
                 candidates.append(_candidates(scores, visible, c.candidate_topk_blocks, block, stable=stable))
-            elif use_blocks and self.layer > c.candidate_source_layer:
+            elif use_blocks and not sparse and self.layer > c.candidate_source_layer:
                 keep = self.shared["candidate_blocks"][:, lo:hi]
                 allowed = torch.zeros(b, hi - lo, math.ceil(width / block), dtype=torch.bool, device=x.device)
                 allowed.scatter_(-1, keep, True)
@@ -733,11 +741,16 @@ class TPOTEngine:
         root = Path(model_dir)
         self.tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
         self.eos_id = self.tokenizer.token_to_id("<｜end▁of▁sentence｜>")
+        from .index_options import IndexOptions
+        index_options = IndexOptions.read(os.environ)
         self.cfg = load_config(root, max_seq_len=max_seq_len)
         if self.rank == 0:
             print(f"[TPOT41] Loading DeepSeek-V4.1 weights from {root} ...", flush=True)
         ckpt = Checkpoint(root, self.cfg, self.rank, self.world, self.device)
         self.model = Decoder(self.cfg, ckpt, self.tokenizer)
+        if index_options.prefill:
+            for li in (24, 28, 32, 36):
+                self.model.layers[li].attn.candidate_prefill = True
         self.journal = Journal(self.model)
         self.draft = DSpark(self.model, ckpt)
         ckpt.close_mmaps()
@@ -792,6 +805,8 @@ class TPOTEngine:
                 self.reducer,
                 fused_normal_moe=self.fused_normal_moe,
                 fused_indexed_moe=self.fused_indexed_moe,
+                candidate=index_options.candidate,
+                candidate_threshold=index_options.position,
             )
             if self._fuse_target_40l
             else None
