@@ -292,8 +292,6 @@ class SpecOps:
         self.markov_head_bf16 = torch.zeros((16384, 256), dtype=torch.bfloat16, device=dev)
         self.markov_head_bf16[: mh.size(0)].copy_(mh.to(torch.bfloat16))
 
-        c_wm, s_wm = quantize_e4m3_e8m0(draft.main_proj.cpu())
-        self.b_wm, self.sb_wm = (t.to(dev) for t in pack_codes_scales_nz(c_wm, s_wm, 80))
         wm_local = draft.main_proj[self.rank * 640 : (self.rank + 1) * 640].cpu()
         c_wm_tp8, s_wm_tp8 = quantize_e4m3_e8m0(wm_local)
         self.b_wm_tp8, self.sb_wm_tp8 = (t.to(dev) for t in pack_codes_scales_nz(c_wm_tp8, s_wm_tp8, 32))
