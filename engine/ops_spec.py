@@ -48,6 +48,16 @@ def _pack_wkv_3200x6144_nz(codes: torch.Tensor, s: torch.Tensor, block: int) -> 
 
 
 @torch.no_grad()
+def pack_head_bf16_nz(weight: torch.Tensor, tn: int = 32) -> torch.Tensor:
+    """Pack [N, K] BF16 LM head into [N // tn, K // 16, tn // 16, 16, 16] contiguous NZ BF16."""
+    n, k = weight.shape
+    assert n % tn == 0 and k % 16 == 0, f"head shape {(n, k)} incompatible with tn={tn}"
+    w = weight.to(torch.bfloat16).contiguous()
+    nt, n16, k16 = n // tn, tn // 16, k // 16
+    return w.reshape(nt, n16, 16, k16, 16).permute(0, 3, 1, 2, 4).contiguous()
+
+
+@torch.no_grad()
 def pack_head_mx8(weight: torch.Tensor, tn: int = 32) -> tuple[torch.Tensor, torch.Tensor]:
     dev = weight.device
     n, k = weight.shape
@@ -253,6 +263,8 @@ class SpecOps:
         self.vocab_lib.ag_vocab_top1_ws_bytes.restype = u32
         self.vocab_lib.ag_vocab_head_top1.argtypes = [_PTR, _PTR, _PTR, _PTR, u32, u32, u32, u32, _PTR]
         self.vocab_lib.ag_vocab_head_top1.restype = i32
+        self.vocab_lib.ag_vocab_head_top1_nz32.argtypes = [_PTR, _PTR, _PTR, _PTR, u32, u32, u32, u32, _PTR]
+        self.vocab_lib.ag_vocab_head_top1_nz32.restype = i32
         self.vocab_lib.ag_vocab_pick.argtypes = [_PTR, _PTR, u32, _PTR]
         self.vocab_lib.ag_vocab_pick.restype = i32
         self.top1_ws = torch.zeros(int(self.vocab_lib.ag_vocab_top1_ws_bytes()), dtype=torch.uint8, device=dev)
@@ -282,11 +294,21 @@ class SpecOps:
         self.prev_cursor = torch.zeros((1,), dtype=torch.int32, device=dev)
         self._fused_pairs_lib = None
 
-        # Pack K1-MXFP4 (default) or MXFP8 head + BF16 Markov head + MXFP8 DSpark seed weights once
-        self.use_head_mx4 = os.environ.get("TPOT41_HEAD_MX4", "1") == "1"
-        if self.use_head_mx4:
+        # Pack Exact Full-Vocab NZ BF16 head (default TPOT41_HEAD_BF16=1) or legacy MX4/MX8 head + BF16 Markov head + MXFP8 DSpark seed weights
+        self.use_head_bf16 = os.environ.get("TPOT41_HEAD_BF16", "1") == "1"
+        self.use_head_mx4 = (not self.use_head_bf16) and (os.environ.get("TPOT41_HEAD_MX4", "1") == "1")
+        self.n_vocab = int(model.head.size(0))
+        if self.use_head_bf16:
+            self.head_bf16_nz = pack_head_bf16_nz(model.head, tn=32)
+            self.head_b_mx = self.head_bf16_nz
+            self.head_sb_mx = self.head_bf16_nz
+            # Replace raw ND model.head with NZ view so prefill vocab_top1 uses NZ32 & ~44 MB+ HBM is freed!
+            model.head = self.head_bf16_nz.view(self.n_vocab, D)
+        elif self.use_head_mx4:
+            self.head_bf16_nz = None
             self.head_b_mx, self.head_sb_mx = pack_head_mx4(model.head)
         else:
+            self.head_bf16_nz = None
             self.head_b_mx, self.head_sb_mx = pack_head_mx8(model.head)
         mh = draft.markov_head
         self.markov_head_bf16 = torch.zeros((16384, 256), dtype=torch.bfloat16, device=dev)
@@ -312,10 +334,16 @@ class SpecOps:
         b, d = x_f32.shape
         out = x_f32.new_empty((b, 2), dtype=torch.float32)
         stream = int(torch.npu.current_stream(x_f32.device).npu_stream)
-        rc = self.vocab_lib.ag_vocab_head_top1(
-            x_f32.data_ptr(), head_bf16.data_ptr(), out.data_ptr(), self.top1_ws.data_ptr(),
-            int(b), int(head_bf16.size(0)), int(d), int(offset), stream,
-        )
+        if self.head_bf16_nz is not None and head_bf16.data_ptr() == self.head_bf16_nz.data_ptr() and d == D:
+            rc = self.vocab_lib.ag_vocab_head_top1_nz32(
+                x_f32.data_ptr(), head_bf16.data_ptr(), out.data_ptr(), self.top1_ws.data_ptr(),
+                int(b), int(head_bf16.size(0)), int(d), int(offset), stream,
+            )
+        else:
+            rc = self.vocab_lib.ag_vocab_head_top1(
+                x_f32.data_ptr(), head_bf16.data_ptr(), out.data_ptr(), self.top1_ws.data_ptr(),
+                int(b), int(head_bf16.size(0)), int(d), int(offset), stream,
+            )
         if rc != 0:
             raise RuntimeError(f"ag_vocab_head_top1 failed ({rc})")
         return out

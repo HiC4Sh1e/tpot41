@@ -48,6 +48,17 @@ def pack_mx8_weight(w: torch.Tensor, tn: int) -> tuple[torch.Tensor, torch.Tenso
 
 
 @torch.no_grad()
+def pack_bf16_weight_nz(w: torch.Tensor, tn: int) -> torch.Tensor:
+    """Pack [N, K] BF16 weight into contiguous Ascend A5 NZ fractal tiles [N/tn, K/16, tn/16, 16, 16]."""
+    if w.ndim == 3 and w.size(0) == 1:
+        w = w[0]
+    w_bf16 = w.to(torch.bfloat16).contiguous()
+    n, k = w_bf16.shape
+    nt, k16, n16 = n // tn, k // 16, tn // 16
+    return w_bf16.reshape(nt, n16, 16, k16, 16).permute(0, 3, 1, 2, 4).contiguous()
+
+
+@torch.no_grad()
 def pack_fn_dual(fn: torch.Tensor) -> torch.Tensor:
     hi = fn.to(torch.bfloat16)
     lo = (fn.float() - hi.float()).to(torch.bfloat16)
@@ -356,14 +367,9 @@ class IndexedAttn:
             )
             comp_mx8 = None
             if source == 1:
-                cw = a.w["compressor.wkv.weight"]
-                res = _try_pack_raw_mx8(raw_mx, ("compressor.wkv",), tuple(cw.shape), 16, dev) or pack_mx8_weight(cw, 16)
-                comp_mx8 = torch.cat([res[0].reshape(-1), res[1].reshape(-1)], dim=0).contiguous()
+                comp_mx8 = pack_bf16_weight_nz(a.w["compressor.wkv.weight"], 16)
             elif source == 2:
-                res = _try_pack_raw_mx8(
-                    raw_mx, ("compressor.wkv", "compressor.wgate"), tuple(a.pool.shape), 32, dev
-                ) or pack_mx8_weight(a.pool, 32)
-                comp_mx8 = torch.cat([res[0].reshape(-1), res[1].reshape(-1)], dim=0).contiguous()
+                comp_mx8 = pack_bf16_weight_nz(a.pool, 32)
             raw_mx.clear()
 
             mx_ws = torch.zeros((self.MXWS_BYTES,), device=dev, dtype=torch.uint8)
@@ -524,7 +530,7 @@ class IndexedAttn:
 
         source, bank, keys, allowed, attn_ptrs, scalars = self._build_args(attn, y_1x6, pos, cursor, graph_tail)
         hc_tensors = (
-            h_c, pre_c, hc._fn_dual,
+            h_c, pre_c, hc.fn,
             x_in, post_in, comb_in,
             res_out, st["hc_tmp"],
             hc.base, hc._scale_pad, hc.norm,
@@ -564,7 +570,7 @@ class IndexedAttn:
 
         source, bank, keys, allowed, attn_ptrs, scalars = self._build_args(attn, y_1x6, pos, cursor, graph_tail)
         hc_tensors = (
-            h_c, pre_c, hc._fn_dual,
+            h_c, pre_c, hc.fn,
             x_in, post_in, comb_in,
             res_out, st["hc_tmp"],
             hc.base, hc._scale_pad, hc.norm,

@@ -645,6 +645,88 @@ class DraftStage:
         self.ring = self.qkv.new_zeros(1, cfg.window_size, cfg.head_dim)
 
 
+@torch.no_grad()
+def build_draft_l0_lut(embed_full_bf16: torch.Tensor, stage0: DraftStage) -> torch.Tensor:
+    """Offline exact Draft Stage-0 Token LUT: [V, 9312] uint8 (q_bf16[4096] | wkv_bf16[512] | hc_f32[24])."""
+    dev = embed_full_bf16.device
+    vocab_size = int(embed_full_bf16.shape[0])
+    lut = torch.empty((vocab_size, 9312), dtype=torch.uint8, device=dev)
+    hc = stage0.a
+    eps = float(stage0.c.norm_eps)
+    hc_eps = float(hc.eps)
+    rms_eps = float(hc.rms_eps)
+    rounds = int(hc.rounds)
+    w_qkv = stage0.qkv.to(torch.bfloat16).contiguous()
+    w_qb = stage0.wq_b.to(torch.bfloat16).contiguous()
+    qn_w = stage0.q_norm.float().to(dev)
+    hc_n = hc.norm.float().to(dev)
+    # Stage-0 input h is 4x replicated embed[tid], so flat_h @ fn_4x == embed @ sum_4_chunks(fn).
+    fn_sum = hc.fn.float().to(dev).view(24, 4, 5120).sum(dim=1).contiguous()
+    b0, b1, b2 = hc.base.float().to(dev).split([4, 4, 16])
+    s0, s1, s2 = hc.scale.float().to(dev).unbind(0)
+    for start in range(0, vocab_size, 4096):
+        end = min(start + 4096, vocab_size)
+        x = embed_full_bf16[start:end].float()
+        inv_rms = torch.rsqrt(x.square().mean(-1, keepdim=True) + rms_eps)
+        g0, g1, g2 = (F.linear(x, fn_sum) * inv_rms).split([4, 4, 16], dim=-1)
+        n_pre = torch.sigmoid(g0 * s0 + b0) + hc_eps
+        n_post = 2.0 * torch.sigmoid(g1 * s1 + b1)
+        m = _sinkhorn((g2 * s2 + b2).unflatten(-1, (4, 4)), rounds, hc_eps)
+        hc_cat = torch.cat([n_pre, n_post, m.flatten(-2)], dim=-1).contiguous()
+        y_norm = (x * inv_rms * hc_n).to(torch.bfloat16)
+        both = F.linear(y_norm, w_qkv)
+        q_raw = both[:, :1280].float()
+        wkv = both[:, 1280:].contiguous()
+        q_n = (q_raw * torch.rsqrt(q_raw.square().mean(-1, keepdim=True) + eps) * qn_w).to(torch.bfloat16)
+        q_out = F.linear(q_n, w_qb).contiguous()
+        lut[start:end, :8192] = q_out.view(torch.uint8)
+        lut[start:end, 8192:9216] = wkv.view(torch.uint8)
+        lut[start:end, 9216:9312] = hc_cat.view(torch.uint8)
+    return lut
+
+
+@torch.no_grad()
+def build_target_l0_lut(embed_full_bf16: torch.Tensor, layer0: Layer) -> torch.Tensor:
+    """Offline exact Target Layer-0 Token LUT: [V, 9312] uint8 (q_bf16[4096] | wkv_bf16[512] | hc_f32[24])."""
+    dev = embed_full_bf16.device
+    vocab_size = int(embed_full_bf16.shape[0])
+    lut = torch.empty((vocab_size, 9312), dtype=torch.uint8, device=dev)
+    attn = layer0.attn
+    hc = layer0.a
+    eps = float(attn.c.norm_eps)
+    q_lora = int(attn.c.q_lora_rank)
+    hc_eps = float(hc.eps)
+    rms_eps = float(hc.rms_eps)
+    rounds = int(hc.rounds)
+    w_qkv = attn.qkv.to(torch.bfloat16).contiguous()
+    w_qb = attn.w["wq_b.weight"].to(torch.bfloat16).contiguous()
+    qn_w = attn.w["q_norm.weight"].float().to(dev)
+    hc_n = hc.norm.float().to(dev)
+    # Layer-0 input h is 4x replicated embed[tid], so flat_h @ fn_4x == embed @ sum_4_chunks(fn).
+    fn_sum = hc.fn.float().to(dev).view(24, 4, 5120).sum(dim=1).contiguous()
+    b0, b1, b2 = hc.base.float().to(dev).split([4, 4, 16])
+    s0, s1, s2 = hc.scale.float().to(dev).unbind(0)
+    for start in range(0, vocab_size, 4096):
+        end = min(start + 4096, vocab_size)
+        x = embed_full_bf16[start:end].float()
+        inv_rms = torch.rsqrt(x.square().mean(-1, keepdim=True) + rms_eps)
+        g0, g1, g2 = (F.linear(x, fn_sum) * inv_rms).split([4, 4, 16], dim=-1)
+        n_pre = torch.sigmoid(g0 * s0 + b0) + hc_eps
+        n_post = 2.0 * torch.sigmoid(g1 * s1 + b1)
+        m = _sinkhorn((g2 * s2 + b2).unflatten(-1, (4, 4)), rounds, hc_eps)
+        hc_cat = torch.cat([n_pre, n_post, m.flatten(-2)], dim=-1).contiguous()
+        y_norm = (x * inv_rms * hc_n).to(torch.bfloat16)
+        both = F.linear(y_norm, w_qkv)
+        q_raw = both[:, :q_lora].float()
+        wkv = both[:, q_lora:].contiguous()
+        q_n = (q_raw * torch.rsqrt(q_raw.square().mean(-1, keepdim=True) + eps) * qn_w).to(torch.bfloat16)
+        q_out = F.linear(q_n, w_qb).contiguous()
+        lut[start:end, :8192] = q_out.view(torch.uint8)
+        lut[start:end, 8192:9216] = wkv.view(torch.uint8)
+        lut[start:end, 9216:9312] = hc_cat.view(torch.uint8)
+    return lut
+
+
 class DSpark:
     def __init__(self, model: Decoder, ckpt: Checkpoint):
         self.model = model
@@ -710,6 +792,23 @@ def _build_base_prefix_ids(tokenizer: Tokenizer, target_len: int = BASE_POS) -> 
     return ids
 
 
+def _gather_full_embed(shard: torch.Tensor, world: int) -> torch.Tensor:
+    """Chunked all_gather (<=33 MiB total/call) so HCCL stays on AIV channels without AICPU_TS fallback."""
+    rows_per_rank, dim = shard.shape
+    full = shard.new_empty(rows_per_rank * world, dim)
+    row_bytes = max(1, dim * shard.element_size())
+    chunk_rows = max(1, (4 * 1024 * 1024) // row_bytes)  # ~4 MiB/rank -> ~32 MiB total (< 64 MiB AIV threshold)
+    buf = shard.new_empty(world, chunk_rows, dim)
+    for r0 in range(0, rows_per_rank, chunk_rows):
+        r1 = min(r0 + chunk_rows, rows_per_rank)
+        n = r1 - r0
+        dst = buf if n == chunk_rows else shard.new_empty(world, n, dim)
+        dist.all_gather_into_tensor(dst, shard[r0:r1].contiguous())
+        for rk in range(world):
+            full[rk * rows_per_rank + r0 : rk * rows_per_rank + r1].copy_(dst[rk])
+    return full
+
+
 class TPOTEngine:
     """Single-stream 8-card PD-integrated DeepSeek-V4.1 engine with permanent 94-kernel NPUGraph."""
 
@@ -747,6 +846,29 @@ class TPOTEngine:
         self.comm_ops = CommOps(self.reducer)
         self.target_moe = TargetMoE(self.model.layers, self.rank)
         self.draft_moe = DraftMoE(self.draft.stages, self.reducer)
+        self._fuse_draft_layer = os.environ.get("TPOT41_FUSE_DRAFT_LAYER", "0") == "1"
+        self._fuse_draft_chain = (
+            self._fuse_draft_layer and os.environ.get("TPOT41_FUSE_DRAFT_CHAIN", "0") == "1"
+        )
+        self._use_draft_l0_lut = (
+            self._fuse_draft_chain
+            and os.environ.get("TPOT41_FUSE_JE_DRAFT_CHAIN", "1") == "1"
+            and os.environ.get("TPOT41_DRAFT_L0_LUT", "1") == "1"
+        )
+        self._fuse_target_40l = os.environ.get("TPOT41_FUSE_TARGET_40L", "0") == "1"
+        self._use_target_l0_lut = (
+            self._fuse_target_40l
+            and os.environ.get("TPOT41_TARGET_L0_LUT", "1") == "1"
+        )
+        self._draft_l0_lut: torch.Tensor | None = None
+        self._target_l0_lut: torch.Tensor | None = None
+        if self._use_draft_l0_lut or self._use_target_l0_lut:
+            embed_full = _gather_full_embed(self.model.embed, self.world)
+            if self._use_draft_l0_lut:
+                self._draft_l0_lut = build_draft_l0_lut(embed_full, self.draft.stages[0])
+            if self._use_target_l0_lut:
+                self._target_l0_lut = build_target_l0_lut(embed_full, self.model.layers[0])
+            del embed_full
         self.normal_attn = NormalAttn(self.model.layers, self.reducer)
         self.indexed_attn = IndexedAttn(self.model.layers, self.reducer)
         self.draft_attn = DraftAttn(self.draft.stages, self.reducer)
@@ -782,7 +904,6 @@ class TPOTEngine:
             if self._fuse_indexed_moe
             else None
         )
-        self._fuse_target_40l = os.environ.get("TPOT41_FUSE_TARGET_40L", "0") == "1"
         self.fused_target_40l = (
             FusedTarget40L(
                 self.model.layers,
@@ -792,16 +913,19 @@ class TPOTEngine:
                 self.reducer,
                 fused_normal_moe=self.fused_normal_moe,
                 fused_indexed_moe=self.fused_indexed_moe,
+                target_l0_lut=self._target_l0_lut,
             )
             if self._fuse_target_40l
             else None
         )
-        self._fuse_draft_layer = os.environ.get("TPOT41_FUSE_DRAFT_LAYER", "0") == "1"
-        self._fuse_draft_chain = (
-            self._fuse_draft_layer and os.environ.get("TPOT41_FUSE_DRAFT_CHAIN", "0") == "1"
-        )
         self.fused_draft_layer = (
-            FusedDraftLayer(self.draft.stages, self.draft_attn, self.draft_moe, self.reducer)
+            FusedDraftLayer(
+                self.draft.stages,
+                self.draft_attn,
+                self.draft_moe,
+                self.reducer,
+                l0_lut=self._draft_l0_lut,
+            )
             if self._fuse_draft_layer
             else None
         )
@@ -1006,6 +1130,7 @@ class TPOTEngine:
                 tap=self.g_tap,
                 engram_kvs=projections,
                 tails=self.g_tails,
+                l0_ids=self.g_block,
             )
             pending = (summed, post, comb)
         else:

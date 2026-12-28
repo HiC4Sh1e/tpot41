@@ -80,7 +80,7 @@ def shard_shared(up: torch.Tensor, down: torch.Tensor, rank: int) -> tuple[torch
 def pack_shared_mxfp8(
     shup: torch.Tensor, shdown: torch.Tensor, dev: torch.device, *, shup_tk: int = 256
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize & NZ-pack shup [576, 5120] (TN=32, TK=256|512) and shdown [5120, 288] (TN=160, TK=128) to MXFP8."""
+    """Quantize & NZ-pack shup [576, 5120] (TN=32, TK=256|512) and shdown [5120, 288->320] (TN=160, TK=128+128+64) to MXFP8."""
     raw_u, sc_u = quantize_e4m3_e8m0(shup.cpu())
     steps = 5120 // shup_tk
     k32 = shup_tk // 32
@@ -89,11 +89,14 @@ def pack_shared_mxfp8(
     sbu = sc_u.reshape(18, 2, 16, steps, k64, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
     shup_mx = torch.cat([bu.reshape(-1), sbu.reshape(-1)], dim=0).to(dev).contiguous()
 
-    w_pad = F.pad(shdown.cpu(), (0, 96))  # [5120, 384]
+    # Zero-loss K=320 (128+128+64) trim: 51,200 B code + 1,600 B scale per AIC (0-ULP vs K=384)
+    w_pad = F.pad(shdown.cpu(), (0, 32))  # [5120, 320]
     raw_d, sc_d = quantize_e4m3_e8m0(w_pad)
     sc_d[:, 9:] = 127
-    bd = raw_d.reshape(32, 10, 16, 3, 4, 32).permute(0, 3, 4, 1, 2, 5).contiguous()
-    sbd = sc_d.reshape(32, 10, 16, 3, 2, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
+    bd = raw_d.reshape(32, 10, 16, 10, 32).permute(0, 3, 1, 2, 4).contiguous()
+    sbd01 = sc_d[:, :8].reshape(32, 10, 16, 2, 2, 2).permute(0, 3, 1, 4, 2, 5).reshape(32, 1280)
+    sbd2 = sc_d[:, 8:].reshape(32, 10, 16, 1, 2).permute(0, 1, 3, 2, 4).reshape(32, 320)
+    sbd = torch.cat([sbd01, sbd2], dim=1).contiguous()
     shdown_mx = torch.cat([bd.reshape(-1), sbd.reshape(-1)], dim=0).to(dev).contiguous()
     return shup_mx, shdown_mx
 
@@ -436,13 +439,20 @@ class TargetMoE:
         self.use_mx4_direct = os.environ.get("TPOT41_MOE_MX4_DIRECT", "0") == "1"
         self.use_mx8_shared = os.environ.get("TPOT41_MOE_MX8_SHARED", "1" if self.use_mx4_direct else "0") == "1"
         self.use_mx4_shup = (
-            self.use_mx4_direct and self.use_mx8_shared and (os.environ.get("TPOT41_MOE_MX4_SHUP", "1") == "1")
+            self.use_mx4_direct and self.use_mx8_shared and (os.environ.get("TPOT41_MOE_MX4_SHUP", "0") == "1")
         )
         self.use_mx8_gate = self.use_mx4_direct and self.use_mx8_shared and (
             os.environ.get("TPOT41_MOE_MX8_GATE", "0") == "1"
         )
+        self.use_bf16_wire = os.environ.get("TPOT41_MOE_BF16_WIRE", "0") == "1"
+        self.use_fp32_fn = os.environ.get("TPOT41_MOE_FP32_FN", "1") == "1"
         if self.use_mx4_direct:
-            self.fn = self.lib.project_ffn_tp8_bf16_mx4direct
+            if self.use_fp32_fn:
+                self.fn = self.lib.project_ffn_tp8_fp32_fp32fn_mx4direct
+            elif self.use_bf16_wire:
+                self.fn = self.lib.project_ffn_tp8_bf16_mx4direct
+            else:
+                self.fn = self.lib.project_ffn_tp8_fp32_mx4direct
         elif self.use_mx8_shared:
             self.fn = self.lib.project_ffn_tp8_bf16_mx8sh
         else:
@@ -492,7 +502,7 @@ class TargetMoE:
                 sb=sb,
                 db=db,
                 dsb=dsb,
-                fn=(hc.fn.to(BF).contiguous() if self.use_mx4_direct else hc.fn),
+                fn=(hc.fn.to(BF).contiguous() if (self.use_mx4_direct and not self.use_fp32_fn) else hc.fn),
                 base=hc.base,
                 scale=hc.scale,
                 norm=hc.norm,
@@ -508,7 +518,7 @@ class TargetMoE:
                 elif self.use_mx4_shup and key == "shared_up":
                     shape = (12, 2 * (H // 8))
                 elif self.use_mx4_direct and self.use_mx8_shared and key == "mid":
-                    dtype, shape = U8, (6144 + 192,)
+                    dtype, shape = U8, (5120 + 160,)
                 buf = _alloc_aligned(shape, dtype, dev, 64 if key == "ids" else 32)
                 if key in ("a", "da"):
                     buf.zero_()
@@ -517,11 +527,9 @@ class TargetMoE:
                 elif self.use_mx4_direct and self.use_mx8_shared and key == "xq":
                     buf[:81920].zero_()
                     buf[81920:].fill_(127)
-                elif self.use_mx4_shup and key == "shared_up":
-                    shape = (12, 2 * (H // 8))
                 elif self.use_mx4_direct and self.use_mx8_shared and key == "mid":
-                    buf[:6144].zero_()
-                    buf[6144:].fill_(127)
+                    buf[:5120].zero_()
+                    buf[5120:].fill_(127)
                 v[key] = buf
 
             ptrs = (ctypes.c_void_p * 39)()

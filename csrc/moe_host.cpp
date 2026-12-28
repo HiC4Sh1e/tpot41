@@ -83,6 +83,12 @@ extern "C" int mega_tp8_launch_comm_bf16_mx8sh(void** ptr, unsigned rows, unsign
 extern "C" int mega_tp8_launch_comm_bf16_mx4direct(void** ptr, unsigned rows, unsigned rank,
                                                    float temp, float scale, float eps, float rms,
                                                    void** windows, aclrtStream stream);
+extern "C" int mega_tp8_launch_comm_fp32_mx4direct(void** ptr, unsigned rows, unsigned rank,
+                                                   float temp, float scale, float eps, float rms,
+                                                   void** windows, aclrtStream stream);
+extern "C" int mega_tp8_launch_comm_fp32_fp32fn_mx4direct(void** ptr, unsigned rows, unsigned rank,
+                                                          float temp, float scale, float eps, float rms,
+                                                          void** windows, aclrtStream stream);
 
 namespace {
 std::mutex lock;
@@ -284,6 +290,10 @@ static int dispatch_project_ffn(void** ptr, unsigned rows, unsigned rank,
         CHECK(mega_tp8_launch_comm_bf16_mx8sh(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
     } else if (mode == 4) {
         CHECK(mega_tp8_launch_comm_bf16_mx4direct(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
+    } else if (mode == 5) {
+        CHECK(mega_tp8_launch_comm_fp32_mx4direct(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
+    } else if (mode == 6) {
+        CHECK(mega_tp8_launch_comm_fp32_fp32fn_mx4direct(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
     } else {
         CHECK(mega_tp8_launch_comm(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
     }
@@ -323,6 +333,20 @@ extern "C" int project_ffn_tp8_bf16_mx4direct(void** ptr, unsigned rows, unsigne
                                               aclrtStream stream) {
     std::lock_guard<std::mutex> guard(lock);
     return dispatch_project_ffn(ptr, rows, rank, temp, scale, eps, rms, stream, 4);
+}
+
+extern "C" int project_ffn_tp8_fp32_mx4direct(void** ptr, unsigned rows, unsigned rank,
+                                              float temp, float scale, float eps, float rms,
+                                              aclrtStream stream) {
+    std::lock_guard<std::mutex> guard(lock);
+    return dispatch_project_ffn(ptr, rows, rank, temp, scale, eps, rms, stream, 5);
+}
+
+extern "C" int project_ffn_tp8_fp32_fp32fn_mx4direct(void** ptr, unsigned rows, unsigned rank,
+                                                     float temp, float scale, float eps, float rms,
+                                                     aclrtStream stream) {
+    std::lock_guard<std::mutex> guard(lock);
+    return dispatch_project_ffn(ptr, rows, rank, temp, scale, eps, rms, stream, 6);
 }
 
 extern "C" int v41_check() {
