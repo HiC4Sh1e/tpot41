@@ -238,36 +238,6 @@
       ],
       "notes": "Speculative decode seed/journal/markov/engram kernels; vector loop scheduling & widened VF reuse."
     },
-    "hc": {
-      "core_mode": "mixed",
-      "flags": [
-        "-O2",
-        "--hoist-limit",
-        "14",
-        "--reuse-cube-descriptors",
-        "--coalesce-scalar-copies",
-        "--prune-word-extensions",
-        "--forward-rebuilt-scalars",
-        "--short-literals",
-        "--immediate-mul",
-        "--patch-aic-literals",
-        "--patch-aiv-literals",
-        "--reuse-vf-widened",
-        "--prune-prologue",
-        "--nested-vf-loops",
-        "--schedule-vf-loops",
-        "--overlap-scalar-waits",
-        "--early-pipe-signals",
-        "--opt-scalar-postra",
-        "--opt-regalloc",
-        "--opt-const-reuse",
-        "--pipe-aware-bar",
-        "--schedule-vf-blocks",
-        "--fold-vf-mem-offsets",
-        "--opt-vf-cfg"
-      ],
-      "notes": "Dual-BF16 Cube mHC Engram boundary kernel."
-    },
     "epilogue": {
       "core_mode": "mixed",
       "flags": [
@@ -355,36 +325,6 @@
         "--opt-vf-cfg"
       ],
       "notes": "Vector-dominant 8-rank MTE collective transport & sharded embedding (markov_propose uses mixed)."
-    },
-    "fused_bookends": {
-      "core_mode": "mixed",
-      "flags": [
-        "-O2",
-        "--hoist-limit",
-        "14",
-        "--reuse-cube-descriptors",
-        "--coalesce-scalar-copies",
-        "--prune-word-extensions",
-        "--forward-rebuilt-scalars",
-        "--short-literals",
-        "--immediate-mul",
-        "--patch-aic-literals",
-        "--patch-aiv-literals",
-        "--reuse-frame-loads",
-        "--prune-prologue",
-        "--nested-vf-loops",
-        "--schedule-vf-loops",
-        "--overlap-scalar-waits",
-        "--early-pipe-signals",
-        "--opt-scalar-postra",
-        "--opt-regalloc",
-        "--opt-const-reuse",
-        "--pipe-aware-bar",
-        "--schedule-vf-blocks",
-        "--fold-vf-mem-offsets",
-        "--opt-vf-cfg"
-      ],
-      "notes": "Fused bookend megakernels (DraftTail+InputEngram and VerifierEpilogue+SeedDynamic)."
     },
     "fused_normal_moe": {
       "core_mode": "mixed",

@@ -29,7 +29,6 @@ REQUIRED_SOS = (
     "libattn_indexed.so",
     "libdraft_attn.so",
     "libepilogue.so",
-    "libhc.so",
     "libspec.so",
     "libvocab.so",
     "libcomm.so",

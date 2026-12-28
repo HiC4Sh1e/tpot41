@@ -154,7 +154,7 @@ class FusedNormalMoE:
                 else 0
             )
 
-            hc_shard_mode = os.environ.get("TPOT41_HC_SHARD", "1").strip().lower()
+            hc_shard_mode = os.environ.get("TPOT41_HC_SHARD", "attn").strip().lower()
             use_attn_hcs = (self.windows is not None) and (hc_shard_mode in ("1", "attn"))
             use_moe_hcs = (self.windows is not None) and (hc_shard_mode in ("1", "moe"))
             if use_attn_hcs:
@@ -616,7 +616,7 @@ class FusedIndexedMoE:
             entries[87] = moe_v["next_pre"].data_ptr()
             entries[88] = moe_v["next_post"].data_ptr()
             entries[89] = moe_v["next_comb"].data_ptr()
-            hc_shard_mode = os.environ.get("TPOT41_HC_SHARD", "1").strip().lower()
+            hc_shard_mode = os.environ.get("TPOT41_HC_SHARD", "attn").strip().lower()
             use_moe_hcs = (self.windows is not None) and (hc_shard_mode in ("1", "moe"))
             if use_moe_hcs:
                 moe_fn_packed = _pack_hc_fn_fp32_sharded(moe_v["fn"], self.rank)
@@ -1214,7 +1214,7 @@ class FusedTarget40L:
         self.fn_comm_bf16.restype = ctypes.c_int
 
         self.bf16_wire = bool(bf16_wire)
-        self._hc_shard_mode = os.environ.get("TPOT41_HC_SHARD", "1").strip().lower()
+        self._hc_shard_mode = os.environ.get("TPOT41_HC_SHARD", "attn").strip().lower()
         if reducer is not None:
             self.rank, self.windows = reducer.windows()
         else:
@@ -1367,7 +1367,7 @@ class FusedTarget40L:
             self.fn_comm_prod is not None
             and self.target_l0_lut is not None
             and l0_ids_ptr != 0
-            and self._hc_shard_mode == "1"
+            and self._hc_shard_mode == "attn"
         ):
             rc = self.fn_comm_prod(*common, self.windows, self.stream)
         else:

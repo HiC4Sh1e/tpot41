@@ -19,7 +19,7 @@ from .checkpoint import Checkpoint, load_config
 from .comm import CommOps, DirectReduce, WORLD
 from .ops_attn import DraftAttn, IndexedAttn, NormalAttn
 from .ops_ffn import DraftMoE, TargetMoE
-from .ops_spec import HcBoundary, InputEngram, SpecOps
+from .ops_spec import InputEngram, SpecOps
 from .ops_fused import FusedDraftLayer, FusedIndexedMoE, FusedNormalMoE, FusedTarget40L
 
 BASE_POS = 1024
@@ -875,7 +875,6 @@ class TPOTEngine:
         self.input_engram = InputEngram(
             self.model.hash, self.model.engrams, self.model.embed, self.model.vocab_start, self.reducer
         )
-        self.hc_boundary = HcBoundary(self.model.layers, self.device)
         self.spec_ops = SpecOps(self.model, self.draft, self.reducer)
         self._fuse_normal_moe = os.environ.get("TPOT41_FUSE_NORMAL_MOE", "0") == "1"
         self._fuse_normal_chain = (

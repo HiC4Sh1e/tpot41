@@ -1,15 +1,12 @@
-"""Speculative decode, Input Engram, mHC Engram boundary, Vocab, and Epilogue megakernels."""
+"""Speculative decode, Input Engram, Vocab, and Epilogue megakernels."""
 from __future__ import annotations
 
 import ctypes
-import os
-from pathlib import Path
-from types import SimpleNamespace
 import torch
 
 from .backend import get_lib_path
 from .comm import DirectReduce, WORLD
-from .ops_attn import pack_codes_scales_nz, pack_fn_dual, quantize_e4m3_e8m0
+from .ops_attn import pack_codes_scales_nz, quantize_e4m3_e8m0
 
 _PTR = ctypes.c_void_p
 D = 5120
@@ -55,61 +52,6 @@ def pack_head_bf16_nz(weight: torch.Tensor, tn: int = 32) -> torch.Tensor:
     w = weight.to(torch.bfloat16).contiguous()
     nt, n16, k16 = n // tn, tn // 16, k // 16
     return w.reshape(nt, n16, 16, k16, 16).permute(0, 3, 1, 2, 4).contiguous()
-
-
-@torch.no_grad()
-def pack_head_mx8(weight: torch.Tensor, tn: int = 32) -> tuple[torch.Tensor, torch.Tensor]:
-    dev = weight.device
-    n, k = weight.shape
-    n_pad = ((n + tn - 1) // tn) * tn
-    w_pad = weight.cpu().float().contiguous()
-    if n_pad != n:
-        w_pad = torch.cat([w_pad, torch.zeros((n_pad - n, k), dtype=torch.float32)], dim=0)
-    raw, scales = quantize_e4m3_e8m0(w_pad)
-    nt, kt, n16 = n_pad // tn, k // 256, tn // 16
-    b_mx = raw.reshape(nt, n16, 16, kt, 8, 32).permute(0, 3, 4, 1, 2, 5).contiguous().view(nt, kt * tn * 256)
-    sb_mx = scales.reshape(nt, n16, 16, kt, 4, 2).permute(0, 3, 1, 4, 2, 5).contiguous().view(nt, kt * (tn * 256) // 32)
-    packed = torch.cat([sb_mx, b_mx], dim=1).to(dev).contiguous()
-    return packed, packed[:, : sb_mx.size(1)]
-
-
-@torch.no_grad()
-def quantize_e2m1_e8m0(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    y = x.float().contiguous().unflatten(-1, (-1, 32))
-    mag = y.abs()
-    peak = mag.amax(-1, keepdim=True).clamp_min_(1.0e-10)
-    p_div6 = (peak * 0.1666666567325592).view(torch.int32)
-    exps = ((p_div6 + 0x7FFFFF) >> 23).clamp(1, 254)
-    inv_s = ((254 - exps) << 23).view(torch.float32)
-    u = mag * inv_s
-    c = torch.zeros_like(u, dtype=torch.uint8)
-    for thresh, val in ((0.25, 1), (0.75, 2), (1.25, 3), (1.75, 4), (2.50, 5), (3.50, 6), (5.00, 7)):
-        c = torch.where(u >= thresh, torch.tensor(val, dtype=torch.uint8), c)
-    sgn = ((y.view(torch.int32) >> 28) & 8).to(torch.uint8)
-    nib = (c | sgn).reshape(x.shape[0], x.shape[1] // 2, 2)
-    packed = (nib[..., 0] | (nib[..., 1] << 4)).contiguous()
-    return packed, exps.squeeze(-1).to(torch.uint8).contiguous()
-
-
-@torch.no_grad()
-def pack_head_mx4(weight: torch.Tensor, tn: int = 32, tk: int = 512) -> tuple[torch.Tensor, torch.Tensor]:
-    dev = weight.device
-    n, k = weight.shape
-    n_pad = ((n + tn - 1) // tn) * tn
-    w_pad = weight.cpu().float().contiguous()
-    if n_pad != n:
-        w_pad = torch.cat([w_pad, torch.zeros((n_pad - n, k), dtype=torch.float32)], dim=0)
-    raw, scales = quantize_e2m1_e8m0(w_pad)
-    nt, steps, kblks, n16 = n_pad // tn, k // tk, tk // 64, tn // 16
-    b_mx = raw.reshape(nt, tn, steps, kblks, 32).permute(0, 2, 3, 1, 4).contiguous().view(nt, steps * tn * tk // 2)
-    sb_mx = (
-        scales.reshape(nt, n16, 16, steps, kblks, 2)
-        .permute(0, 3, 1, 4, 2, 5)
-        .contiguous()
-        .view(nt, steps * (tn * tk) // 32)
-    )
-    packed = torch.cat([sb_mx, b_mx], dim=1).to(dev).contiguous()
-    return packed, packed[:, : sb_mx.size(1)]
 
 
 class InputEngram:
@@ -197,59 +139,8 @@ class InputEngram:
         return self.out_assembled.unbind(0), self.h_out, self.pre_out
 
 
-class HcBoundary:
-    """Native Dual-BF16 Cube mHC Engram boundary runner (used on Layer 1 & Layer 14 during T=6 decode)."""
-
-    def __init__(self, layers: list, device: torch.device):
-        path = get_lib_path("libhc.so")
-        self.lib = ctypes.CDLL(str(path))
-        u32, f32 = ctypes.c_uint32, ctypes.c_float
-        self.fn_engram = self.lib.run_ag_hc_boundary_cube_engram
-        self.fn_engram.argtypes = [_PTR] * 17 + [u32, u32, u32, f32, f32, u32, _PTR]
-        self.fn_engram.restype = ctypes.c_int
-
-        self.tmp = torch.empty((26624,), device=device, dtype=torch.float32)
-        for dec_layer in layers:
-            if dec_layer.engram is not None:
-                dec_layer.a._fn_dual = pack_fn_dual(dec_layer.a.fn)
-                dec_layer.a._engram_bufs = SimpleNamespace(
-                    res=torch.empty((6, 1, 4, D), dtype=torch.bfloat16, device=device),
-                    y=torch.empty((6, 1, D), dtype=torch.bfloat16, device=device),
-                    nxt=torch.empty((6, 1, 4), dtype=torch.float32, device=device),
-                    post=torch.empty((6, 1, 4), dtype=torch.float32, device=device),
-                    comb=torch.empty((6, 1, 4, 4), dtype=torch.float32, device=device),
-                )
-
-    def prepare_after_engram(
-        self,
-        hc,
-        h: torch.Tensor,
-        pending: tuple[torch.Tensor, torch.Tensor, torch.Tensor],
-        pre: torch.Tensor,
-        engram,
-        projected_kv: torch.Tensor,
-    ):
-        x_in, post_in, comb_in = (t.contiguous() for t in pending)
-        h_c, pre_c, kv_c = h.contiguous(), pre.contiguous(), projected_kv.contiguous()
-        b = hc._engram_bufs
-        x_is_fp32 = 1 if x_in.dtype == torch.float32 else 0
-        stream = int(torch.npu.current_stream(h_c.device).npu_stream)
-        rc = self.fn_engram(
-            h_c.data_ptr(), pre_c.data_ptr(), hc._fn_dual.data_ptr(),
-            x_in.data_ptr(), post_in.data_ptr(), comb_in.data_ptr(),
-            b.res.data_ptr(), self.tmp.data_ptr(),
-            hc.base.data_ptr(), hc.scale.data_ptr(), hc.norm.data_ptr(),
-            b.y.data_ptr(), b.nxt.data_ptr(), b.post.data_ptr(), b.comb.data_ptr(),
-            kv_c.data_ptr(), engram.weight.contiguous().data_ptr(),
-            6, 1, x_is_fp32, float(hc.eps), float(hc.rms_eps), int(hc.rounds), stream,
-        )
-        if rc != 0:
-            raise RuntimeError(f"run_ag_hc_boundary_cube_engram failed ({rc})")
-        return b.res, b.y, b.nxt, b.post, b.comb
-
-
 class SpecOps:
-    """Native Speculative Bookends: GraphJournal, DraftTail, VerifierEpilogue, SeedMX8, VocabTop1/Pick."""
+    """Native Speculative Bookends: DraftTail, VerifierEpilogue, SeedMX8, VocabTop1/Pick."""
 
     def __init__(self, model, draft, reducer: DirectReduce):
         self.rank, self.windows = reducer.windows()
@@ -269,12 +160,8 @@ class SpecOps:
         self.vocab_lib.ag_vocab_pick.restype = i32
         self.top1_ws = torch.zeros(int(self.vocab_lib.ag_vocab_top1_ws_bytes()), dtype=torch.uint8, device=dev)
 
-        # 2. libspec.so (graph_journal + seed_dynamic_mx8 + seed_dynamic_mx8_tp8)
+        # 2. libspec.so (seed_dynamic_mx8_tp8)
         self.spec_lib = ctypes.CDLL(str(get_lib_path("libspec.so")))
-        self.spec_lib.run_ag_graph_journal.argtypes = [_PTR] * 15 + [u32, u32, u32, u32, u32, _PTR]
-        self.spec_lib.run_ag_graph_journal.restype = i32
-        self.spec_lib.run_ag_seed_dynamic_mx8.argtypes = [_PTR] * 20 + [u32, f32, u32, u32, u32, _PTR]
-        self.spec_lib.run_ag_seed_dynamic_mx8.restype = i32
         self.spec_lib.run_ag_seed_dynamic_mx8_tp8.argtypes = [_PTR] * 20 + [u32, f32, u32, u32, u32, u32, win_p, _PTR]
         self.spec_lib.run_ag_seed_dynamic_mx8_tp8.restype = i32
 
@@ -294,22 +181,13 @@ class SpecOps:
         self.prev_cursor = torch.zeros((1,), dtype=torch.int32, device=dev)
         self._fused_pairs_lib = None
 
-        # Pack Exact Full-Vocab NZ BF16 head (default TPOT41_HEAD_BF16=1) or legacy MX4/MX8 head + BF16 Markov head + MXFP8 DSpark seed weights
-        self.use_head_bf16 = os.environ.get("TPOT41_HEAD_BF16", "1") == "1"
-        self.use_head_mx4 = (not self.use_head_bf16) and (os.environ.get("TPOT41_HEAD_MX4", "1") == "1")
+        # Pack Exact Full-Vocab NZ BF16 head + BF16 Markov head + MXFP8 DSpark seed weights
         self.n_vocab = int(model.head.size(0))
-        if self.use_head_bf16:
-            self.head_bf16_nz = pack_head_bf16_nz(model.head, tn=32)
-            self.head_b_mx = self.head_bf16_nz
-            self.head_sb_mx = self.head_bf16_nz
-            # Replace raw ND model.head with NZ view so prefill vocab_top1 uses NZ32 & ~44 MB+ HBM is freed!
-            model.head = self.head_bf16_nz.view(self.n_vocab, D)
-        elif self.use_head_mx4:
-            self.head_bf16_nz = None
-            self.head_b_mx, self.head_sb_mx = pack_head_mx4(model.head)
-        else:
-            self.head_bf16_nz = None
-            self.head_b_mx, self.head_sb_mx = pack_head_mx8(model.head)
+        self.head_bf16_nz = pack_head_bf16_nz(model.head, tn=32)
+        self.head_b_mx = self.head_bf16_nz
+        self.head_sb_mx = self.head_bf16_nz
+        # Replace raw ND model.head with NZ view so prefill vocab_top1 uses NZ32 & ~44 MB+ HBM is freed!
+        model.head = self.head_bf16_nz.view(self.n_vocab, D)
         mh = draft.markov_head
         self.markov_head_bf16 = torch.zeros((16384, 256), dtype=torch.bfloat16, device=dev)
         self.markov_head_bf16[: mh.size(0)].copy_(mh.to(torch.bfloat16))
@@ -356,33 +234,6 @@ class SpecOps:
         if rc != 0:
             raise RuntimeError(f"ag_vocab_pick failed ({rc})")
         return out
-
-    def graph_journal_backup(
-        self,
-        journal,
-        history: torch.Tensor,
-        dummy_ids: torch.Tensor,
-        cursor: torch.Tensor,
-        keep: torch.Tensor,
-        rope_table: torch.Tensor,
-        rope_window: torch.Tensor,
-        tails: torch.Tensor,
-        *,
-        start_pos: int,
-        stop: int,
-    ) -> None:
-        stream = int(torch.npu.current_stream(journal.rings.device).npu_stream)
-        rc = self.spec_lib.run_ag_graph_journal(
-            journal.rings.data_ptr(), journal.bank.data_ptr(), journal.log.data_ptr(),
-            history.data_ptr(), journal.history.data_ptr(), journal.table.data_ptr(),
-            dummy_ids.data_ptr(), cursor.data_ptr(), keep.data_ptr(),
-            rope_table.data_ptr(), rope_window.data_ptr(),
-            tails.data_ptr(), tails.data_ptr(), tails.data_ptr(),
-            tails.data_ptr(), int(dummy_ids.size(1)), int(journal.cap), int(start_pos), int(stop),
-            0, stream,
-        )
-        if rc != 0:
-            raise RuntimeError(f"run_ag_graph_journal failed ({rc})")
 
     def draft_tail(
         self,

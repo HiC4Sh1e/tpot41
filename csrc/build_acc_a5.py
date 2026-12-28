@@ -13,8 +13,8 @@ Pipeline per operator:
 
 Usage:
   python3 csrc/build_acc_a5.py
-  python3 csrc/build_acc_a5.py --ops spec,vocab,hc,attn_indexed
-  python3 csrc/build_acc_a5.py --generate-only --ops spec,vocab,hc,attn_indexed
+  python3 csrc/build_acc_a5.py --ops spec,vocab,attn_indexed
+  python3 csrc/build_acc_a5.py --generate-only --ops spec,vocab,attn_indexed
   python3 csrc/build_acc_a5.py --dry-run
 """
 from __future__ import annotations
@@ -55,12 +55,11 @@ class OpSpec:
 OP_SPECS: dict[str, OpSpec] = {
     "moe": OpSpec("moe", "moe.asc", ("moe_host.cpp",), tuple(MTE_FLAGS), True),
     "draft_ffn": OpSpec("draft_ffn", "draft_ffn.asc", ("draft_ffn_host.cpp",), tuple(MTE_FLAGS), True),
-    "input": OpSpec("input", "input.asc", ("input_host.cpp",), tuple(MTE_FLAGS), True),
+    "input": OpSpec("input", "input.asc", (), tuple(MTE_FLAGS), False),
     "attn_normal": OpSpec("attn_normal", "attn_normal.asc"),
     "attn_indexed": OpSpec("attn_indexed", "attn_indexed.asc"),
     "draft_attn": OpSpec("draft_attn", "draft_attn.asc"),
     "epilogue": OpSpec("epilogue", "epilogue.asc"),
-    "hc": OpSpec("hc", "hc.asc"),
     "spec": OpSpec("spec", "spec.asc"),
     "vocab": OpSpec("vocab", "vocab.asc"),
     "comm": OpSpec("comm", "comm.asc"),
@@ -913,7 +912,6 @@ def export_device_ir(
     ir_dir.mkdir(parents=True, exist_ok=True)
     asc_src = CSRC_DIR / op.asc_file
     inc_flags = _asc_include_flags(asc_home)
-    inline_py = ACC_A5_DIR / "tools" / "inline.py"
 
     def _run_export(extra_ir: tuple[str, ...]) -> tuple[Path | None, Path | None]:
         cmd = [
@@ -974,29 +972,24 @@ def export_device_ir(
 
 
 def _ensure_inlined_ll(op_name: str, arch_suffix: str, ir_dir: Path, log_path: Path, dry_run: bool) -> Path | None:
-    """Resolve or convert (from .bc via bc2ll/llvm-dis + inline.py) the inlined .ll in ir_dir."""
+    """Resolve or convert (from .bc via llvm-dis) the device .ll in ir_dir."""
     inlined_ll = ir_dir / f"{op_name}_{arch_suffix}.inlined.ll"
     raw_ll = ir_dir / f"{op_name}_{arch_suffix}.ll"
     raw_bc = ir_dir / f"{op_name}_{arch_suffix}.bc"
-    inline_py = ACC_A5_DIR / "tools" / "inline.py"
     if inlined_ll.is_file():
         return inlined_ll
     if not raw_ll.is_file() and raw_bc.is_file():
-        bc2ll = None
+        llvm_dis = None
         for cand in (
-            Path("/private/tmp/acc_a5_tpot41/bc2ll"),
             ACC_A5_DIR / "build" / "sdk" / "bin" / "llvm-dis",
             shutil.which("llvm-dis"),
         ):
             if cand and Path(cand).is_file():
-                bc2ll = str(cand)
+                llvm_dis = str(cand)
                 break
-        if not bc2ll:
-            raise RuntimeError(f"Found {raw_bc} but no bc2ll / llvm-dis available to disassemble it")
-        if bc2ll.endswith("bc2ll"):
-            _run_cmd([bc2ll, str(raw_bc), str(raw_ll)], log_path=log_path, dry_run=dry_run)
-        else:
-            _run_cmd([bc2ll, str(raw_bc), "-o", str(raw_ll)], log_path=log_path, dry_run=dry_run)
+        if not llvm_dis:
+            raise RuntimeError(f"Found {raw_bc} but no llvm-dis available to disassemble it")
+        _run_cmd([llvm_dis, str(raw_bc), "-o", str(raw_ll)], log_path=log_path, dry_run=dry_run)
     if raw_ll.is_file():
         return raw_ll
     return None
@@ -1190,7 +1183,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--ops",
         type=str,
         default=",".join(ALL_OPS),
-        help=f"Comma-separated list of operators to build (default: all 11: {','.join(ALL_OPS)})",
+        help=f"Comma-separated list of operators to build (default: all {len(ALL_OPS)}: {','.join(ALL_OPS)})",
     )
     p.add_argument("--profile", type=Path, default=DEFAULT_PROFILES, help="Path to acc_a5_profiles.json")
     p.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory (default: csrc/build_acc_a5)")

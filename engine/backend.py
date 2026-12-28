@@ -4,7 +4,7 @@ Environment variables:
     TPOT41_BACKEND     : "bisheng" (default) or "acc-a5"
     TPOT41_ACC_A5_OPS  : Optional comma-separated list of operators to load from
                          csrc/build_acc_a5 even when TPOT41_BACKEND=bisheng
-                         (e.g. "spec,vocab,hc,attn_indexed" or "libspec.so,libhc.so").
+                         (e.g. "spec,vocab,attn_indexed" or "libspec.so,libvocab.so").
 """
 from __future__ import annotations
 
