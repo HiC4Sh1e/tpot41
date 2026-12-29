@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include "megamla_layout.h"
+#include "index_cp8_layout.h"
 
 #ifndef V41_MTE_BLOCKS
 #define V41_MTE_BLOCKS 16
@@ -95,6 +96,7 @@ struct Context {
     uint64_t min_window_bytes = 0;
     bool has_all64 = false;
     bool paired = false;
+    bool history = false;
     int mode = 0; // 0 = fast64 FP32, 1 = exact64 RS7_AG1 7-slot BF16, 2 = fast64 BF16-wire
 };
 Context ctx;
@@ -149,6 +151,14 @@ int checkFlags64(uint32_t base_words, const char* tag) {
 
 int checkStream() {
     CHECK(aclrtSynchronizeStream(ctx.stream));
+    if (ctx.history) {
+        uint32_t state[8 * 8];
+        auto ptr = static_cast<uint8_t*>(ctx.windows[ctx.rank]) + tp41_cp8::Base;
+        CHECK(aclrtMemcpy(state, sizeof(state), ptr, sizeof(state), ACL_MEMCPY_DEVICE_TO_HOST));
+        for (unsigned i = 0; i < 8; ++i) {
+            if (state[i*8 + 1]) return report("CP8 history transfer timeout", -13);
+        }
+    }
     if (ctx.paired) {
         uint32_t state[megamla::kLanes * 8];
         auto ptr = static_cast<uint8_t*>(ctx.windows[ctx.rank]) + megamla::kBase;
@@ -337,6 +347,18 @@ extern "C" int project_ffn_tp8_bf16_mx4direct(void** ptr, unsigned rows, unsigne
 extern "C" int v41_check() {
     std::lock_guard<std::mutex> guard(lock);
     return ctx.comm ? checkStream() : -6;
+}
+
+extern "C" int v41_history_init() {
+    std::lock_guard<std::mutex> guard(lock);
+    if (!ctx.comm || ctx.min_window_bytes < tp41_cp8::End) return -13;
+    if (!ctx.history) {
+        auto ptr = static_cast<uint8_t*>(ctx.windows[ctx.rank]) + tp41_cp8::Base;
+        CHECK(aclrtMemsetAsync(ptr, tp41_cp8::Control, 0, tp41_cp8::Control, ctx.stream));
+        CHECK(aclrtSynchronizeStream(ctx.stream));
+        ctx.history = true;
+    }
+    return 0;
 }
 
 extern "C" int v41_pair_init() {

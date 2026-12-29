@@ -5,6 +5,8 @@
   </picture>
 </p>
 
+[四层 Gather 与八路历史分片实验](bench/INDEX-KEYS.md)用于四核双图、B1、T6 的长序列解码。分片默认关闭，提供独立的诊断和性能构建。
+
 **面向单机八卡昇腾 Ascend 950DT（`dav-3510`）的 DeepSeek-V4.1 单流投机推理引擎 —— 单步 3 层 `DSpark` 草稿 + 40 层主干验证极限融合为 `4` 个原生大核（`0` 独立 HCCL 算子），支持 `bisheng` 与内置 `3rdparty/acc-a5` 双编译后端。**
 
 | 场景 (Prefill / Decode) | 负载类型 | 编译后端 | TPOT (单流吞吐) | 纯图 P50 (Min) / 单步 P50 | 投机步长 (每步提交 `τ`) |

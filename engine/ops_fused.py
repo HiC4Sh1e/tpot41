@@ -1119,6 +1119,8 @@ class FusedTarget40L:
         candidate: str = "off",
         candidate_threshold: int = 65536,
         candidate_clock: bool = False,
+        history: str = "off",
+        history_threshold: int = 263168,
     ):
         if not bool(getattr(target_moe, "use_mx4_direct", False)):
             raise RuntimeError("FusedTarget40L requires TargetMoE with TPOT41_MOE_MX4_DIRECT=1")
@@ -1135,12 +1137,16 @@ class FusedTarget40L:
         key_end = {"off": 0, "l24": 24, "shared": 36}.get(candidate)
         if key_end is None:
             raise ValueError("unknown candidate mode")
-        if key_end or candidate_clock:
+        from .index_options import history_layers
+        self.history = history_layers(history, history_threshold)
+        if key_end or candidate_clock or self.history:
             if self.row_split or reducer is None or so_path is not None or len(layers) != 40:
                 raise ValueError("candidate keys require the dedicated TP8 single-slot target")
             if not 65536 <= candidate_threshold <= 526336:
                 raise ValueError("unsupported candidate gate")
             name = "libfused_target_40l_probe.so" if candidate_clock else "libfused_target_40l_keys.so"
+            if self.history:
+                name = "libfused_target_40l_cp8_probe.so" if candidate_clock else "libfused_target_40l_cp8.so"
         path = get_lib_path(name, so_path)
         self.lib = ctypes.CDLL(str(path))
         p = ctypes.c_void_p
@@ -1178,13 +1184,27 @@ class FusedTarget40L:
         )
 
         ext = (0, 0, 0, 0)
-        if key_end or candidate_clock:
-            if self.lib.tp41_candidate_abi() != (202 if candidate_clock else 201):
+        if key_end or candidate_clock or self.history:
+            abi = (211 if self.history else 201) + int(candidate_clock)
+            if self.lib.tp41_candidate_abi() != abi:
                 raise RuntimeError("incompatible key workspace ABI")
             indexed = self._indexed.layer_states
             if set(indexed) != {2, 8, 14, 20, 24, 28, 32, 36}:
                 raise ValueError("unexpected DS41 index layers")
             ref = indexed[20]
+            if self.history:
+                for li in self.history:
+                    st = indexed[li]
+                    if (st.source != (1 if li == 20 else 2) or st.keys.dtype != torch.bfloat16
+                            or not st.keys.is_contiguous() or st.keys.shape[-1] != 128
+                            or st.pad % 64 or st.pad > 527360 or st.keys.shape[1] > st.pad):
+                        raise ValueError("invalid history score layout")
+                init = getattr(reducer._lib, "v41_history_init", None)
+                ok = init is not None and init() == 0
+                ready = torch.tensor([int(ok)],device=ref.keys.device,dtype=torch.int32)
+                torch.distributed.all_reduce(ready, op=torch.distributed.ReduceOp.MIN)
+                if ready.item() != 1:
+                    raise RuntimeError("insufficient CP8 window")
             if (ref.keys.dtype != torch.bfloat16 or not ref.keys.is_contiguous()
                     or ref.keys.shape[-1] != 128 or not 102400 <= ref.pad <= 527360
                     or ref.allowed is None or ref.allowed.dtype != torch.int32):
@@ -1254,7 +1274,7 @@ class FusedTarget40L:
                     tap_offset,
                     tail_idx,
                     engram_idx,
-                    *ext,
+                    *(ext if idx not in self.history else (*ext[:2], 0x80000000, history_threshold)),
                 )
             )
 

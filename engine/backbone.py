@@ -781,6 +781,14 @@ class TPOTEngine:
         self.eos_id = self.tokenizer.token_to_id("<｜end▁of▁sentence｜>")
         from .index_options import IndexOptions
         index_options = IndexOptions.read(os.environ)
+        # All ranks must agree before any one of them can enter a peer wait.
+        signature = index_options.signature() + [int(os.environ.get("TPOT41_FUSE_TARGET_ROWS","0")),
+                                                 int(max_seq_len)]
+        stamp = torch.tensor(signature, dtype=torch.int32, device=self.device)
+        stamps = [torch.empty_like(stamp) for _ in range(WORLD)]
+        dist.all_gather(stamps, stamp)
+        if any(x.cpu().tolist() != signature for x in stamps):
+            raise ValueError("inconsistent TP8 history, KV capacity or candidate mode")
         self.cfg = load_config(root, max_seq_len=max_seq_len)
         if self.rank == 0:
             print(f"[TPOT41] Loading DeepSeek-V4.1 weights from {root} ...", flush=True)
@@ -845,6 +853,8 @@ class TPOTEngine:
                 fused_indexed_moe=self.fused_indexed_moe,
                 candidate=index_options.candidate,
                 candidate_threshold=index_options.position,
+                history=index_options.history,
+                history_threshold=index_options.history_position,
             )
             if self._fuse_target_40l
             else None
@@ -1433,6 +1443,10 @@ class TPOTEngine:
                     step_p50_ms=step_p50,
                     acceptance=acceptance,
                 )
+                if self.fused_target_40l is not None and self.fused_target_40l.history:
+                    # CP8 timeouts are sticky. Never report a successful request
+                    # or reuse this stream after a failed peer transfer.
+                    self.reducer.check()
                 yield out_slice, True, stats
                 return
             if out_slice:

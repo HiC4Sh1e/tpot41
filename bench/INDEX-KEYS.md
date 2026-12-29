@@ -4,10 +4,10 @@
 
 ## 使用
 
-在原版四核运行环境中使用相同的权重和编译工具链。构建前保留干净的构建目录。运行下列命令会额外编译 keys、probe 和 rows 三个 40 层库。
+在原版四核运行环境中使用相同的权重和编译工具链。在干净目录编译。BUILD_KEYS 增加 keys、probe 和 rows 三个库，BUILD_CP8 增加 cp8 和 cp8_probe 两个库。历史分片还需配套的 libmoe.so。仅验证过 bisheng。
 
 ```bash
-TPOT41_BUILD_KEYS=1 bash csrc/build.sh --backend bisheng
+TPOT41_BUILD_KEYS=1 TPOT41_BUILD_CP8=1 bash csrc/build.sh --backend bisheng
 python3 -B -m unittest discover -s bench -p 'test_*.py'
 ```
 
@@ -18,6 +18,8 @@ python3 -B -m unittest discover -s bench -p 'test_*.py'
 | TPOT41_DRAFT_REQUEST_RESET | auto | 仅四核 JE/MX4Direct 旧库开启逐请求快照，修复库跳过。1 强制快照，0 强制关闭 |
 | TPOT41_INDEX_KEYS | off | off 为本地，l24 只改 L24，shared 复用到 L28、L32、L36 |
 | TPOT41_INDEX_MIN_POS | 65536 | 按每次验证开始时的物理游标判断，包含 1024 系统前缀。仅控制 l24 与 shared |
+| TPOT41_INDEX_HISTORY | off | l2、l8、l14、l20 是单层。c2 选前面三个源层。all 选这四个源层。可叠加 shared，与 rows 互斥 |
+| TPOT41_HISTORY_MIN_POS | 263168 | 物理游标达到阈值才按历史分片，允许 131072 至 526336。阈值不影响四层 Gather |
 | TPOT41_FUSE_TARGET_ROWS | 0 | 设为 1 使用二版行分摊，与以上两个候选模式互斥。物理位置至少 66560 时，在 L2、8、14、24、28、32、36 启用 |
 | TPOT41_INDEX_PREFILL | 0 | 设为 1，在单请求 128 行预填的四个 C1 重选层尝试先取候选再恢复完整分数面 |
 
@@ -31,7 +33,22 @@ export TPOT41_FUSE_TARGET_ROWS=0
 export TPOT41_INDEX_PREFILL=0
 ```
 
-主干实验要求启用 TPOT41_FUSE_TARGET_40L。对照测试另通过 HybridInfer 的 ds41_four_keys.py 在同一进程捕获多套图并显式切换。运行该脚本前将上述实验开关恢复为默认。诊断库只能由显式 candidate_clock 参数选择，不应用于请求性能测试。
+主干实验要求启用 TPOT41_FUSE_TARGET_40L。叠加历史分片时增加以下设置。
+
+```bash
+export TPOT41_INDEX_HISTORY=all
+export TPOT41_HISTORY_MIN_POS=263168
+```
+
+推荐值对应 256K 用户输入加 1024 个系统位置。六档探索实验把 Gather 和分片门槛分别设为 65536 和 132096，以暴露 128K 的通信代价。两者在同一张图里按轮判断，不在轮间更换图。短序列跳过通信。可用 `TPOT41_INDEX_HISTORY=off` 重启回到仅 Gather，对比纯本地还需 `TPOT41_INDEX_KEYS=off`。诊断库通过显式 candidate_clock 参数选择。
+
+## 八路历史分片
+
+1. L20 处理完整历史，L2、L8、L14 处理压缩历史。六行采用最大可见宽度 `(pos+6)//ratio`，每个 rank 以 128 条为边界取得一段。六行自己的可见长度保持 `(pos+row+1)//ratio`。非末段允许多算一个 64 条微块，发布时截断。只有第 0 秩可复用原先预取的第一块键。
+2. [主干](../csrc/fused_target_40l.asc)使用原版点积、gain、BF16 舍入和有序整数编码。每个 rank 的 48 个 AIV 将六行各切成 8 条带，发布可见分数码的低 16 位。C1 消费层掩码中的负数不走此通道。接收端重新扩为 int32，按全局历史位置写回，再由原筛选器屏蔽无效尾部，计算有序 Top-512 和 L20 的 Top-2048 块。始终保留完整尾块的优先规则。新方案不传逻辑 ID，避免跨 65535 的块号截断。
+3. [对称窗口](../csrc/index_cp8_layout.h)从每卡 5 MiB 起使用 802816 B。每卡预留 4096 B 控制区和 8 个 99840 B 发布槽。最小窗口须达到 6045696 B。元数据在初始化时由主机检查。每个有向连接维护独立轮次、就绪和读取完成信号，先发布再通知，全体读完并确认才允许复用。更换图或投机回滚不重置轮次。交换阶段仅占用向量核，矩阵核继续原有的投影准备。
+4. [通信实现](../csrc/index_cp8.h)轮询有上限。错误标记保留到 `reducer.check()`，验证脚本在请求和诊断结束后检查。出现错误直接作废整组并重建八秩。当前接口不能保证已流式发出的输出可撤回，仅用于隔离验证。不能让某一秩运行中单独降级。
+5. 生产构建与诊断构建的工作区接口版本分别为 211、212。后者增加八层原始分数和逐 AIV 时钟。使用 HybridInfer 的 `benchmarks/ds41_cp8.py` 对比同模型、同前缀的 P1 与 P1 加历史分片。报告门槛与逐包验证见其配套文档。
 
 ## 首次请求和跨请求精度
 
@@ -49,5 +66,5 @@ export TPOT41_INDEX_PREFILL=0
 - 只改变打分的键、掩码与可见长度，保留每层自己的 Q、gain、Top-512 和原有 KV 读取。根据压紧块号反查原始逻辑 ID，然后交给原版合并与注意力计算。
 - 每套候选目标额外分配 29 MiB 每卡。诊断另保留 8×6×527360 个 int32 分数及 64 路时间戳。图绑定私有工作区，当前不支持多个请求并发写同一块。
 - 512K 用户输入加系统前缀、1024 枚输出、验证超前与安全余量时，实验容量选为 526848。元数据每行 66560 个 int32，编译期检查头部和块数。所有使用该布局的库必须一起重编。切勿直接沿用旧二进制。
-- history_partition.py 给出可验证的八路精确归并。history_device.py 通过原生 run_index_score_cube 做打分，后续筛选、AllGather 与归并是独立的 PyTorch 设备实验，不在正式主干中。
+- history_partition.py 和 history_device.py 仍提供局部 Top-k 与 AllGather 的独立参考。40 层主干的 CP8 走有序码交换，保留原全局选择。两个实验不能混合计时。
 - 回退时把三个实验路径均关闭，按本地配置重建双图。核对精度应覆盖位置、同分、回滚、草稿、整轮输出和有序 ID。仅看到最终输出相同不够。
