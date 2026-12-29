@@ -17,7 +17,7 @@ def resolve(capacity=526848, **env):
 
 class Serving(unittest.TestCase):
     def test_default_graph_and_capacity(self):
-        self.assertEqual(resolve(), IndexOptions("shared", 132096, False, "all", 263168))
+        self.assertEqual(resolve(), IndexOptions("shared", 132096, False, "off", 263168))
         for capacity in (17920, 65536, 132096, 1048576):
             o = resolve(capacity)
             self.assertEqual((o.candidate, o.history), ("off", "off"))
@@ -30,6 +30,8 @@ class Serving(unittest.TestCase):
         for env in (dict(TPOT41_FUSE_TARGET_ROWS="1"), dict(TPOT41_INDEX_PREFILL="1"),
                     dict(TPOT41_INDEX_KEYS="off"), dict(TPOT41_FUSE_TARGET_40L="0"),
                     dict(TPOT41_BACKEND="acc-a5"), dict(TPOT41_ACC_A5_OPS="spec"),
+                    dict(TPOT41_DRAFT_L0_LUT="0"), dict(TPOT41_TARGET_L0_LUT="0"),
+                    dict(TPOT41_HC_SHARD="moe"), dict(TPOT41_MOE_FP32_FN="0"),
                     dict(TPOT41_MOE_MX8_SHARED="0")):
             o = resolve(**env)
             self.assertEqual((o.candidate, o.history), ("off", "off"))

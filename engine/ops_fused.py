@@ -7,8 +7,8 @@ weights & buffers. Supports `TPOT41_BACKEND=bisheng|acc-a5` via `engine/backend.
 from __future__ import annotations
 
 import ctypes
-import struct
 import os
+import struct
 from pathlib import Path
 from types import SimpleNamespace
 import torch
@@ -46,6 +46,17 @@ _FUSED_COMMON_ARGTYPES = [
 ]
 
 
+def _pack_hc_fn_fp32(fn_t: torch.Tensor) -> torch.Tensor:
+    """Offline-pack HC fn [24, 20480] -> [40, 24, 4, 128] contiguous FP32 (48 KiB/AIV, 3 x 16 KiB bursts)."""
+    return fn_t.float().reshape(24, 4, 40, 128).permute(2, 0, 1, 3).contiguous()
+
+
+def _pack_hc_fn_fp32_sharded(fn_t: torch.Tensor, rank: int) -> torch.Tensor:
+    """Wave-50C HC-S: Offline-pack rank's 3 contiguous HC fn rows -> [40, 3, 4, 128] FP32 (6 KiB/AIV, 1 burst)."""
+    lo = int(rank) * 3
+    return fn_t.float()[lo : lo + 3].reshape(3, 4, 40, 128).permute(2, 0, 1, 3).contiguous()
+
+
 def _alloc_desc_64b(entries: list[int], device: torch.device) -> torch.Tensor:
     """Allocate a 64B-aligned 64-entry uint64 device descriptor table."""
     assert len(entries) == DESC_ENTRIES
@@ -72,9 +83,11 @@ class FusedNormalMoE:
         target_moe,
         reducer: DirectReduce | None = None,
         *,
-        bf16_wire: bool = True,
+        bf16_wire: bool | None = None,
         so_path: str | Path | None = None,
     ):
+        if bf16_wire is None:
+            bf16_wire = os.environ.get("TPOT41_MOE_BF16_WIRE", "0") == "1"
         path = get_lib_path("libfused_normal_moe.so", so_path)
         self.lib = ctypes.CDLL(str(path))
         self.use_mx4_direct = bool(getattr(target_moe, "use_mx4_direct", False))
@@ -141,6 +154,22 @@ class FusedNormalMoE:
                 else 0
             )
 
+            hc_shard_mode = os.environ.get("TPOT41_HC_SHARD", "attn").strip().lower()
+            use_attn_hcs = (self.windows is not None) and (hc_shard_mode in ("1", "attn"))
+            use_moe_hcs = (self.windows is not None) and (hc_shard_mode in ("1", "moe"))
+            if use_attn_hcs:
+                attn_fn_packed = _pack_hc_fn_fp32_sharded(hc.fn, self.rank)
+                attn_fn_sharded_ptr = attn_fn_packed.data_ptr()
+            else:
+                attn_fn_packed = _pack_hc_fn_fp32(hc.fn)
+                attn_fn_sharded_ptr = 0
+            if use_moe_hcs:
+                moe_fn_packed = _pack_hc_fn_fp32_sharded(moe_v["fn"], self.rank)
+                moe_fn_sharded_ptr = moe_fn_packed.data_ptr()
+            else:
+                moe_fn_packed = _pack_hc_fn_fp32(moe_v["fn"])
+                moe_fn_sharded_ptr = 0
+
             entries = [0] * DESC_ENTRIES
             # Attn weights & scratch [0..20]
             entries[0] = mxw["b_in"].data_ptr()
@@ -159,7 +188,7 @@ class FusedNormalMoE:
             entries[13] = w["attn_sink"].data_ptr()
             entries[14] = hc_st["out"].data_ptr()
             entries[15] = normal_attn.ws.data_ptr()
-            entries[16] = hc._fn_dual.data_ptr()
+            entries[16] = attn_fn_packed.data_ptr()
             entries[17] = hc.base.data_ptr()
             entries[18] = hc.scale.data_ptr()
             entries[19] = hc.norm.data_ptr()
@@ -204,10 +233,15 @@ class FusedNormalMoE:
             entries[56] = moe_v["next_pre"].data_ptr()
             entries[57] = moe_v["next_post"].data_ptr()
             entries[58] = moe_v["next_comb"].data_ptr()
+            entries[59] = moe_fn_packed.data_ptr()
+            entries[60] = moe_fn_sharded_ptr
+            entries[61] = attn_fn_sharded_ptr
 
             dev = hc_st["out"].device
             self.layer_states[idx] = SimpleNamespace(
                 attn=a,
+                attn_fn_packed=attn_fn_packed,
+                moe_fn_packed=moe_fn_packed,
                 entries=entries,
                 desc=_alloc_desc_64b(entries, dev),
                 ncp=ncp,
@@ -417,9 +451,11 @@ class FusedIndexedMoE:
         target_moe,
         reducer: DirectReduce | None = None,
         *,
-        bf16_wire: bool = True,
+        bf16_wire: bool | None = None,
         so_path: str | Path | None = None,
     ):
+        if bf16_wire is None:
+            bf16_wire = os.environ.get("TPOT41_MOE_BF16_WIRE", "0") == "1"
         path = get_lib_path("libfused_indexed_moe.so", so_path)
         self.lib = ctypes.CDLL(str(path))
         self.use_mx4_direct = bool(getattr(target_moe, "use_mx4_direct", False))
@@ -483,8 +519,8 @@ class FusedIndexedMoE:
             )
 
             entries = [0] * IDX_DESC_ENTRIES
-            # IndexedAttn Stage-0 mHC & Engram [0..10]
-            entries[0] = hc._fn_dual.data_ptr()
+            # IndexedAttn Stage-0 mHC & Engram [0..10] (Exact FP32 AIV hc_attn_fn)
+            entries[0] = hc.fn.data_ptr()
             entries[1] = hc.base.data_ptr()
             entries[2] = hc._scale_pad.data_ptr()
             entries[3] = hc.norm.data_ptr()
@@ -580,10 +616,21 @@ class FusedIndexedMoE:
             entries[87] = moe_v["next_pre"].data_ptr()
             entries[88] = moe_v["next_post"].data_ptr()
             entries[89] = moe_v["next_comb"].data_ptr()
+            hc_shard_mode = os.environ.get("TPOT41_HC_SHARD", "attn").strip().lower()
+            use_moe_hcs = (self.windows is not None) and (hc_shard_mode in ("1", "moe"))
+            if use_moe_hcs:
+                moe_fn_packed = _pack_hc_fn_fp32_sharded(moe_v["fn"], self.rank)
+                entries[90] = moe_fn_packed.data_ptr()
+                entries[91] = moe_fn_packed.data_ptr()
+            else:
+                moe_fn_packed = _pack_hc_fn_fp32(moe_v["fn"])
+                entries[90] = moe_fn_packed.data_ptr()
+                entries[91] = 0
 
             dev = idx_st["out_f32_16"].device
             self.layer_states[idx] = SimpleNamespace(
                 attn=a,
+                moe_fn_packed=moe_fn_packed,
                 desc=_alloc_desc_64b_n(entries, IDX_DESC_ENTRIES, dev),
                 source=int(source),
                 pad=int(idx_st["pad"]),
@@ -719,6 +766,7 @@ class FusedDraftLayer:
         reducer: DirectReduce | None = None,
         *,
         bf16_wire: bool = True,
+        l0_lut: torch.Tensor | None = None,
         so_path: str | Path | None = None,
     ):
         path = get_lib_path("libfused_draft_layer.so", so_path)
@@ -737,7 +785,11 @@ class FusedDraftLayer:
         self.fn_je_chain_local = getattr(self.lib, "ag_run_fused_je_draft_chain_mx4direct", None)
         self.fn_je_chain_comm = getattr(self.lib, "ag_run_fused_je_draft_chain_mx4direct_comm", None)
         self.fn_je_chain_comm_bf16 = getattr(self.lib, "ag_run_fused_je_draft_chain_mx4direct_comm_bf16", None)
+        self.fn_je_chain_l0lut_local = getattr(self.lib, "ag_run_fused_je_draft_chain_mx4direct_l0lut", None)
+        self.fn_je_chain_l0lut_comm = getattr(self.lib, "ag_run_fused_je_draft_chain_mx4direct_l0lut_comm", None)
+        self.fn_je_chain_l0lut_comm_bf16 = getattr(self.lib, "ag_run_fused_je_draft_chain_mx4direct_l0lut_comm_bf16", None)
         self.has_je_chain = self.fn_je_chain_local is not None
+        self.l0_lut = l0_lut
 
         self.fn_local.argtypes = _FUSED_DRAFT_COMMON_ARGTYPES + [p]
         self.fn_local.restype = ctypes.c_int
@@ -772,6 +824,13 @@ class FusedDraftLayer:
             self.fn_je_chain_comm.restype = ctypes.c_int
             self.fn_je_chain_comm_bf16.argtypes = je_chain_argtypes + [ctypes.POINTER(p), p]
             self.fn_je_chain_comm_bf16.restype = ctypes.c_int
+            if self.fn_je_chain_l0lut_local is not None:
+                self.fn_je_chain_l0lut_local.argtypes = je_chain_argtypes + [p]
+                self.fn_je_chain_l0lut_local.restype = ctypes.c_int
+                self.fn_je_chain_l0lut_comm.argtypes = je_chain_argtypes + [ctypes.POINTER(p), p]
+                self.fn_je_chain_l0lut_comm.restype = ctypes.c_int
+                self.fn_je_chain_l0lut_comm_bf16.argtypes = je_chain_argtypes + [ctypes.POINTER(p), p]
+                self.fn_je_chain_l0lut_comm_bf16.restype = ctypes.c_int
         self._je_desc_cache: dict[tuple[int, ...], torch.Tensor] = {}
 
         self.bf16_wire = bool(bf16_wire)
@@ -1004,6 +1063,8 @@ class FusedDraftLayer:
         ids_c = ids.contiguous()
         rows_per_rank, dim = shard_embed.shape
         num_tokens = int(ids_c.numel())
+        use_l0_lut = (self.l0_lut is not None) and (self.fn_je_chain_l0lut_local is not None)
+        l0_lut_ptr = int(self.l0_lut.data_ptr()) if use_l0_lut else 0
         entries = (
             ids_c.data_ptr(),
             shard_embed.data_ptr(),
@@ -1019,7 +1080,7 @@ class FusedDraftLayer:
             int(dim) | (int(repeat) << 32),
             int(T) | (int(journal.cap) << 32),
             int(start_pos) | (int(stop) << 32),
-            0,
+            l0_lut_ptr,
             0,
         )
         je_desc = self._je_desc_cache.get(entries)
@@ -1049,7 +1110,14 @@ class FusedDraftLayer:
             st0.moe_hc_eps,
             st0.moe_hc_rms_eps,
         )
-        if self.windows is None:
+        if use_l0_lut:
+            if self.windows is None:
+                rc = self.fn_je_chain_l0lut_local(*common, stream)
+            elif self.bf16_wire:
+                rc = self.fn_je_chain_l0lut_comm_bf16(*common, self.windows, stream)
+            else:
+                rc = self.fn_je_chain_l0lut_comm(*common, self.windows, stream)
+        elif self.windows is None:
             rc = self.fn_je_chain_local(*common, stream)
         elif self.bf16_wire:
             rc = self.fn_je_chain_comm_bf16(*common, self.windows, stream)
@@ -1076,6 +1144,7 @@ _FUSED_TARGET_40L_COMMON_ARGTYPES = [
     ctypes.c_void_p,  # engram_kv1
     ctypes.c_void_p,  # tails_u8
     ctypes.c_void_p,  # cursor
+    ctypes.c_void_p,  # l0_ids_gm
     ctypes.c_uint,    # pos
     ctypes.c_uint,    # hc_rounds
     ctypes.c_uint,    # rank
@@ -1114,7 +1183,8 @@ class FusedTarget40L:
         *,
         fused_normal_moe: FusedNormalMoE | None = None,
         fused_indexed_moe: FusedIndexedMoE | None = None,
-        bf16_wire: bool = True,
+        bf16_wire: bool | None = None,
+        target_l0_lut: torch.Tensor | None = None,
         so_path: str | Path | None = None,
         candidate: str = "off",
         candidate_threshold: int = 65536,
@@ -1122,16 +1192,14 @@ class FusedTarget40L:
         history: str = "off",
         history_threshold: int = 263168,
     ):
+        if bf16_wire is None:
+            bf16_wire = os.environ.get("TPOT41_MOE_BF16_WIRE", "0") == "1"
         if not bool(getattr(target_moe, "use_mx4_direct", False)):
             raise RuntimeError("FusedTarget40L requires TargetMoE with TPOT41_MOE_MX4_DIRECT=1")
         self.row_split = os.environ.get("TPOT41_FUSE_TARGET_ROWS", "0") == "1"
         if self.row_split:
-            if reducer is None or so_path is not None:
-                raise ValueError("row exchange requires TP8 and the dedicated 40-layer library")
-            if reducer._lib.v41_pair_init() != 0:
-                raise RuntimeError("cannot reserve the TP8 row exchange window")
-            torch.distributed.barrier()
-        name = "libfused_target_40l_rows.so" if self.row_split else "libfused_target_40l.so"
+            raise ValueError("fa1531f already distributes two rows per rank; remove TPOT41_FUSE_TARGET_ROWS")
+        name = "libfused_target_40l.so"
         self.candidate = candidate
         self.key_ws = None
         key_end = {"off": 0, "l24": 24, "shared": 36}.get(candidate)
@@ -1153,6 +1221,7 @@ class FusedTarget40L:
 
         self.fn_local = self.lib.ag_run_fused_target_40l_mx4direct
         self.fn_comm = self.lib.ag_run_fused_target_40l_mx4direct_comm
+        self.fn_comm_prod = getattr(self.lib, "ag_run_fused_target_40l_mx4direct_comm_prod", None)
         self.fn_comm_bf16 = self.lib.ag_run_fused_target_40l_mx4direct_comm_bf16
 
         self.fn_local.argtypes = _FUSED_TARGET_40L_COMMON_ARGTYPES + [p]
@@ -1161,10 +1230,15 @@ class FusedTarget40L:
         self.fn_comm.argtypes = _FUSED_TARGET_40L_COMMON_ARGTYPES + [ctypes.POINTER(p), p]
         self.fn_comm.restype = ctypes.c_int
 
+        if self.fn_comm_prod is not None:
+            self.fn_comm_prod.argtypes = _FUSED_TARGET_40L_COMMON_ARGTYPES + [ctypes.POINTER(p), p]
+            self.fn_comm_prod.restype = ctypes.c_int
+
         self.fn_comm_bf16.argtypes = _FUSED_TARGET_40L_COMMON_ARGTYPES + [ctypes.POINTER(p), p]
         self.fn_comm_bf16.restype = ctypes.c_int
 
         self.bf16_wire = bool(bf16_wire)
+        self._hc_shard_mode = os.environ.get("TPOT41_HC_SHARD", "attn").strip().lower()
         if reducer is not None:
             self.rank, self.windows = reducer.windows()
         else:
@@ -1183,9 +1257,9 @@ class FusedTarget40L:
             else FusedIndexedMoE(layers, indexed_attn, target_moe, reducer, bf16_wire=bf16_wire)
         )
 
-        ext = (0, 0, 0, 0)
+        ptr = 0
         if key_end or candidate_clock or self.history:
-            abi = (211 if self.history else 201) + int(candidate_clock)
+            abi = (311 if self.history else 301) + int(candidate_clock)
             if self.lib.tp41_candidate_abi() != abi:
                 raise RuntimeError("incompatible key workspace ABI")
             indexed = self._indexed.layer_states
@@ -1218,9 +1292,9 @@ class FusedTarget40L:
             size = (29 << 20) + (8 * 6 * 527360 * 4 if candidate_clock else 0)
             self.key_ws = torch.empty(size, device=ref.keys.device, dtype=torch.uint8)
             ptr = self.key_ws.data_ptr()
-            ext = ptr & 0xffffffff, ptr >> 32, key_end, candidate_threshold
 
         self.num_layers = len(layers)
+        self.target_l0_lut = target_l0_lut
         tail_map = {2: 0, 8: 1, 14: 2}
         engram_map = {1: 0, 14: 1}
         meta_chunks: list[bytes] = []
@@ -1260,9 +1334,14 @@ class FusedTarget40L:
                 tap_offset = (idx - 37) * D if idx >= 37 else 0xFFFFFFFF
                 tail_idx = 0xFFFFFFFF
 
+            l0_lut_ptr = (
+                int(target_l0_lut.data_ptr())
+                if (idx == 0 and target_l0_lut is not None)
+                else 0
+            )
             meta_chunks.append(
                 struct.pack(
-                    "<Q10I4I",
+                    "<Q10IQ2I",
                     desc_ptr,
                     is_idx,
                     merge_mode,
@@ -1274,7 +1353,9 @@ class FusedTarget40L:
                     tap_offset,
                     tail_idx,
                     engram_idx,
-                    *(ext if idx not in self.history else (*ext[:2], 0x80000000, history_threshold)),
+                    ptr if is_idx else l0_lut_ptr,
+                    (0x80000000 if idx in self.history else key_end) if is_idx else 0,
+                    (history_threshold if idx in self.history else candidate_threshold) if is_idx else 0,
                 )
             )
 
@@ -1299,6 +1380,7 @@ class FusedTarget40L:
         tap: torch.Tensor,
         engram_kvs: list[torch.Tensor] | tuple[torch.Tensor, torch.Tensor],
         tails: torch.Tensor,
+        l0_ids: torch.Tensor | None = None,
     ):
         """Run all 40 Target layers (L0..L39) in ONE persistent kernel launch.
 
@@ -1309,6 +1391,11 @@ class FusedTarget40L:
         kv1 = engram_kvs[1].contiguous()
         tails_c = tails.contiguous()
         tap_c = tap.contiguous()
+        l0_ids_ptr = (
+            int(l0_ids.contiguous().data_ptr())
+            if (self.target_l0_lut is not None and l0_ids is not None)
+            else 0
+        )
         st0 = self._st0
 
         common = (
@@ -1321,6 +1408,7 @@ class FusedTarget40L:
             kv1.data_ptr(),
             tails_c.data_ptr(),
             cursor.data_ptr(),
+            l0_ids_ptr,
             int(pos),
             int(st0.hc_rounds),
             int(self.rank),
@@ -1336,6 +1424,13 @@ class FusedTarget40L:
             rc = self.fn_local(*common, self.stream)
         elif self.bf16_wire:
             rc = self.fn_comm_bf16(*common, self.windows, self.stream)
+        elif (
+            self.fn_comm_prod is not None
+            and self.target_l0_lut is not None
+            and l0_ids_ptr != 0
+            and self._hc_shard_mode == "attn"
+        ):
+            rc = self.fn_comm_prod(*common, self.windows, self.stream)
         else:
             rc = self.fn_comm(*common, self.windows, self.stream)
         if rc != 0:

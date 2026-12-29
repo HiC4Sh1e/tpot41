@@ -4,14 +4,14 @@
 // Key records are BF16[128]. These are index keys, not latent KV values.
 namespace ag_candidate {
 constexpr unsigned Span = 1280; // largest contiguous stripe incl. tail and alignment
-constexpr unsigned MaxBlocks = 12800; // 6*2048 winners and <=7 holes per AIV
+constexpr unsigned MaxBlocks = 4608; // 2*2048 winners and <=7 holes per AIV
 constexpr unsigned ListBytes = 4096;
 constexpr unsigned MaskBytes = 65536;
 constexpr unsigned KeyBytes = 2u << 20;
 constexpr unsigned TraceBytes = 28u << 20;
 constexpr unsigned CodesBytes = 29u << 20;
 
-// Encode one logical id and all six allowed bits as one word. Only one
+// Encode one logical id and both local allowed bits as one word. Only one
 // scalar copy per retained block. All GM writes use aligned UB sources.
 __simd_vf__ inline void encode(__ubuf__ int32_t* raw, __ubuf__ uint32_t* counts,
         unsigned lo, unsigned end, unsigned n) {
@@ -25,7 +25,7 @@ __simd_vf__ inline void encode(__ubuf__ int32_t* raw, __ubuf__ uint32_t* counts,
         vector_int32_t id = asc_add_scalar(lane, static_cast<int32_t>(lo + j * 64u), all);
         vector_int32_t flags = zero;
         #pragma unroll
-        for (unsigned r = 0; r < 6; ++r) {
+        for (unsigned r = 0; r < 2; ++r) {
             vector_int32_t f = asc_loadalign(raw + r * Span + j * 64u);
             vector_int32_t bit = asc_duplicate_scalar(static_cast<int32_t>(1u << r), all);
             flags = asc_add(flags, asc_select(bit, zero, asc_lt(zero, f, all)), all);
@@ -45,7 +45,7 @@ __simd_vf__ inline void unpack(__ubuf__ int32_t* temp, __ubuf__ int32_t* compact
         vector_int32_t x = asc_loadalign(compact + j * 64u);
         asc_storealign(temp + j * 64u, asc_shiftright_scalar(x, 6, all), all);
         #pragma unroll
-        for (unsigned r = 0; r < 6; ++r) {
+        for (unsigned r = 0; r < 2; ++r) {
             asc_storealign(temp + (r + 1u) * Span + j * 64u, asc_and(x, one, all), all);
             x = asc_shiftright_scalar(x, 1, all);
         }
@@ -53,12 +53,12 @@ __simd_vf__ inline void unpack(__ubuf__ int32_t* temp, __ubuf__ int32_t* compact
 }
 
 __aicore__ inline void pack(__gm__ uint8_t* ws, __gm__ int32_t* allowed,
-        __gm__ uint8_t* keys, unsigned pos, unsigned pad) {
+        __gm__ uint8_t* keys, unsigned pos, unsigned pad, unsigned row_lo) {
     // Each AIV owns a sorted, disjoint stripe of the logical block domain.
     // Exclude the last two blocks when partitioning. Both must belong to AIV63
-    // so prefix padding never separates the six causal endpoints.
+    // so prefix padding never separates both local causal endpoints.
     const unsigned lane = block_idx * 2u + asc_get_sub_block_id();
-    const unsigned count = (pos + 13u) / 8u;
+    const unsigned count = (pos + row_lo + 9u) / 8u;
     const unsigned groups = (count - 2u) / 64u;
     const unsigned lo = ((groups * lane) / 64u) * 64u;
     const unsigned end = lane == 63u ? count : ((groups * (lane + 1u)) / 64u) * 64u;
@@ -73,8 +73,8 @@ __aicore__ inline void pack(__gm__ uint8_t* ws, __gm__ int32_t* allowed,
     auto ids = (__gm__ int32_t*)(ws + ListBytes);
     auto masks = (__gm__ int32_t*)(ws + MaskBytes);
 
-    for (unsigned r = 0; r < 6; ++r)
-        asc_copy_gm2ub_align(raw + r * Span, allowed + r * stride + lo, vectors * 256u);
+    for (unsigned r = 0; r < 2; ++r)
+        asc_copy_gm2ub_align(raw + r * Span, allowed + (row_lo + r) * stride + lo, vectors * 256u);
     asc_sync_pipe(PIPE_ALL);
     auto compact = (__ubuf__ int32_t*)(ub + 86016u);
     encode(raw, scan, lo, end, vectors);
@@ -108,8 +108,8 @@ __aicore__ inline void pack(__gm__ uint8_t* ws, __gm__ int32_t* allowed,
     for (unsigned j = 0; j < lane; ++j) start += scan[j*8u];
     if (width > 0) {
         asc_copy_ub2gm_align(ids + start, temp + begin, width * 4u);
-        for (unsigned r = 0; r < 6; ++r)
-            asc_copy_ub2gm_align(masks + r * stride + start,
+        for (unsigned r = 0; r < 2; ++r)
+            asc_copy_ub2gm_align(masks + (row_lo + r) * stride + start,
                 temp + (r+1)*Span + begin, width * 4u);
     }
     if (lane == 63u) {
@@ -136,7 +136,7 @@ __aicore__ inline void pack(__gm__ uint8_t* ws, __gm__ int32_t* allowed,
             if (i >= first + 4u) asc_sync_wait(PIPE_MTE3, PIPE_MTE2, ev);
             for (unsigned k = 0; k < 8; ++k) {
                 const unsigned id = static_cast<unsigned>(raw[(i-first)*8u+k]);
-                unsigned valid = pos + 6u - id * 8u;
+                unsigned valid = pos + row_lo + 2u - id * 8u;
                 valid = valid < 8u ? valid : 8u;
                 asc_copy_gm2ub_align(buf + k*2048u, keys + id * 2048u, valid * 256u);
             }

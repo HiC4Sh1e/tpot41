@@ -238,36 +238,6 @@
       ],
       "notes": "Speculative decode seed/journal/markov/engram kernels; vector loop scheduling & widened VF reuse."
     },
-    "hc": {
-      "core_mode": "mixed",
-      "flags": [
-        "-O2",
-        "--hoist-limit",
-        "14",
-        "--reuse-cube-descriptors",
-        "--coalesce-scalar-copies",
-        "--prune-word-extensions",
-        "--forward-rebuilt-scalars",
-        "--short-literals",
-        "--immediate-mul",
-        "--patch-aic-literals",
-        "--patch-aiv-literals",
-        "--reuse-vf-widened",
-        "--prune-prologue",
-        "--nested-vf-loops",
-        "--schedule-vf-loops",
-        "--overlap-scalar-waits",
-        "--early-pipe-signals",
-        "--opt-scalar-postra",
-        "--opt-regalloc",
-        "--opt-const-reuse",
-        "--pipe-aware-bar",
-        "--schedule-vf-blocks",
-        "--fold-vf-mem-offsets",
-        "--opt-vf-cfg"
-      ],
-      "notes": "Dual-BF16 Cube mHC Engram boundary kernel."
-    },
     "epilogue": {
       "core_mode": "mixed",
       "flags": [
@@ -356,36 +326,6 @@
       ],
       "notes": "Vector-dominant 8-rank MTE collective transport & sharded embedding (markov_propose uses mixed)."
     },
-    "fused_bookends": {
-      "core_mode": "mixed",
-      "flags": [
-        "-O2",
-        "--hoist-limit",
-        "14",
-        "--reuse-cube-descriptors",
-        "--coalesce-scalar-copies",
-        "--prune-word-extensions",
-        "--forward-rebuilt-scalars",
-        "--short-literals",
-        "--immediate-mul",
-        "--patch-aic-literals",
-        "--patch-aiv-literals",
-        "--reuse-frame-loads",
-        "--prune-prologue",
-        "--nested-vf-loops",
-        "--schedule-vf-loops",
-        "--overlap-scalar-waits",
-        "--early-pipe-signals",
-        "--opt-scalar-postra",
-        "--opt-regalloc",
-        "--opt-const-reuse",
-        "--pipe-aware-bar",
-        "--schedule-vf-blocks",
-        "--fold-vf-mem-offsets",
-        "--opt-vf-cfg"
-      ],
-      "notes": "Fused bookend megakernels (DraftTail+InputEngram and VerifierEpilogue+SeedDynamic)."
-    },
     "fused_normal_moe": {
       "core_mode": "mixed",
       "ir_flags": [
@@ -421,15 +361,23 @@
         "--opt-pipe-sched",
         "--opt-scalar-postra",
         "--opt-regalloc",
+        "--opt-regalloc-split",
         "--opt-const-reuse",
+        "--opt-hot-cold-layout",
+        "--opt-outline-cold-leaves",
         "--pipe-aware-bar",
+        "--opt-bar-downgrade",
+        "--opt-narrow-mte3-bar",
+        "--opt-unroll-cube-loops",
+        "--opt-lsr",
+        "--opt-ldp-stp",
         "--schedule-vf-blocks",
         "--fold-vf-mem-offsets",
         "--opt-vf-cfg",
         "--vf-flatten-limit",
         "64"
       ],
-      "notes": "Phase-isolated NormalAttn + TargetMoE (T6 & MX4Direct & persistent chain) megakernel (32 Normal layers, MergeMode 0/1/2); full MoE VF/MAC/frame-prefetch + pipe-sched + compact CFG VF lowering (--vf-flatten-limit 64)."
+      "notes": "Phase-isolated NormalAttn + TargetMoE (T6 & MX4Direct & persistent chain) megakernel (32 Normal layers, MergeMode 0/1/2); full MoE VF/MAC/frame-prefetch + pipe-sched + hot-cold layout + cold-leaf outlining + compact CFG VF lowering (--vf-flatten-limit 64)."
     },
     "fused_indexed_moe": {
       "core_mode": "mixed",
@@ -484,7 +432,7 @@
       "flags": [
         "-O2",
         "--hoist-limit",
-        "8",
+        "14",
         "--reuse-cube-descriptors",
         "--coalesce-scalar-copies",
         "--prune-word-extensions",
@@ -508,16 +456,15 @@
         "--schedule-vf-loops",
         "--overlap-scalar-waits",
         "--early-pipe-signals",
-        "--opt-pipe-sched",
         "--opt-scalar-postra",
         "--opt-regalloc",
         "--opt-regalloc-split",
         "--opt-const-reuse",
+        "--opt-hot-cold-layout",
         "--pipe-aware-bar",
         "--opt-bar-downgrade",
         "--opt-narrow-mte3-bar",
         "--opt-unroll-cube-loops",
-        "--opt-lsr",
         "--opt-ldp-stp",
         "--schedule-vf-blocks",
         "--fold-vf-mem-offsets",
@@ -525,7 +472,7 @@
         "--vf-flatten-limit",
         "64"
       ],
-      "notes": "Phase-isolated DraftAttn + DraftFFN (MX4Direct & persistent JE chain) megakernel; Stage-6 dedup + compact 7-peer comm loops + --hoist-limit 8 + --opt-regalloc-split + --opt-narrow-mte3-bar cuts AIV ICache misses -67% (5.5%->1.8%) and shrinks je_draft_chain_true_true ELF -7.68 KB."
+      "notes": "Phase-isolated DraftAttn + DraftFFN (MX4Direct & persistent JE chain) megakernel with 24 KiB-guarded hot-cold layout."
     },
     "fused_target_40l": {
       "core_mode": "mixed",
@@ -564,6 +511,8 @@
         "--opt-regalloc",
         "--opt-regalloc-split",
         "--opt-const-reuse",
+        "--opt-hot-cold-layout",
+        "--opt-outline-cold-leaves",
         "--pipe-aware-bar",
         "--opt-bar-downgrade",
         "--opt-narrow-mte3-bar",
@@ -576,7 +525,7 @@
         "--vf-flatten-limit",
         "64"
       ],
-      "notes": "7-kernel 40-layer persistent Target megakernel (NormalAttn + IndexedAttn + TargetMoE MX4Direct); full MoE VF/MAC/frame-prefetch + pipe-sched + --opt-regalloc-split + --opt-bar-downgrade + --opt-unroll-cube-loops + compact CFG VF lowering (--vf-flatten-limit 64)."
+      "notes": "7-kernel 40-layer persistent Target megakernel (NormalAttn + IndexedAttn + TargetMoE MX4Direct); full MoE VF/MAC/frame-prefetch + pipe-sched + --opt-regalloc-split + --opt-hot-cold-layout + --opt-outline-cold-leaves + --opt-bar-downgrade + --opt-unroll-cube-loops + compact CFG VF lowering (--vf-flatten-limit 64)."
     },
     "fused_bookend_pairs": {
       "core_mode": "mixed",
@@ -586,7 +535,7 @@
       "flags": [
         "-O2",
         "--hoist-limit",
-        "14",
+        "8",
         "--reuse-cube-descriptors",
         "--coalesce-scalar-copies",
         "--prune-word-extensions",
@@ -606,9 +555,12 @@
         "--opt-pipe-sched",
         "--opt-scalar-postra",
         "--opt-regalloc",
+        "--opt-regalloc-split",
         "--opt-const-reuse",
+        "--opt-hot-cold-layout",
         "--pipe-aware-bar",
         "--opt-bar-downgrade",
+        "--opt-narrow-mte3-bar",
         "--opt-unroll-cube-loops",
         "--opt-lsr",
         "--opt-ldp-stp",
@@ -618,7 +570,7 @@
         "--vf-flatten-limit",
         "64"
       ],
-      "notes": "5-kernel cross-bookend fusion pairs (ag_fused_verifier_seed_mte_k and ag_fused_draft_tail_input_mte_k); mixed Cube+Vector+MTE with pipe-sched + --opt-bar-downgrade + --opt-unroll-cube-loops + compact CFG VF lowering (--vf-flatten-limit 64)."
+      "notes": "Cross-bookend fusion pairs (ag_fused_verifier_seed_mte_k and ag_fused_draft_tail_input_mte_k) with hot-cold layout."
     }
   }
 }

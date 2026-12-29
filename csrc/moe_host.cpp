@@ -1,5 +1,4 @@
 #include <stdint.h>
-#include "megamla_layout.h"
 #include "index_cp8_layout.h"
 
 #ifndef V41_MTE_BLOCKS
@@ -67,15 +66,6 @@ constexpr uint64_t kEndBytesAll64 =
     uint64_t(kInboxBaseRsB + kFlagsWordsRsB + kPayloadWordsRsB) * sizeof(uint32_t); // 2,654,208 B (2.53125 MiB)
 } // namespace
 
-extern "C" int v41_launch(void* data, uint32_t count, uint32_t rank, void** windows, void* stream);
-extern "C" int v41_launch_allgather_small(void* dst, const void* src, uint32_t count_f32,
-                                          uint32_t rank, void** windows, void* stream);
-extern "C" int mega_tp8_launch_comm(void** ptr, unsigned rows, unsigned rank,
-                                    float temp, float scale, float eps, float rms,
-                                    void** windows, aclrtStream stream);
-extern "C" int mega_tp8_launch_comm_exact(void** ptr, unsigned rows, unsigned rank,
-                                          float temp, float scale, float eps, float rms,
-                                          void** windows, aclrtStream stream);
 extern "C" int mega_tp8_launch_comm_bf16(void** ptr, unsigned rows, unsigned rank,
                                          float temp, float scale, float eps, float rms,
                                          void** windows, aclrtStream stream);
@@ -85,6 +75,12 @@ extern "C" int mega_tp8_launch_comm_bf16_mx8sh(void** ptr, unsigned rows, unsign
 extern "C" int mega_tp8_launch_comm_bf16_mx4direct(void** ptr, unsigned rows, unsigned rank,
                                                    float temp, float scale, float eps, float rms,
                                                    void** windows, aclrtStream stream);
+extern "C" int mega_tp8_launch_comm_fp32_mx4direct(void** ptr, unsigned rows, unsigned rank,
+                                                   float temp, float scale, float eps, float rms,
+                                                   void** windows, aclrtStream stream);
+extern "C" int mega_tp8_launch_comm_fp32_fp32fn_mx4direct(void** ptr, unsigned rows, unsigned rank,
+                                                          float temp, float scale, float eps, float rms,
+                                                          void** windows, aclrtStream stream);
 
 namespace {
 std::mutex lock;
@@ -95,19 +91,9 @@ struct Context {
     void* stream = nullptr;
     uint64_t min_window_bytes = 0;
     bool has_all64 = false;
-    bool paired = false;
     bool history = false;
-    int mode = 0; // 0 = fast64 FP32, 1 = exact64 RS7_AG1 7-slot BF16, 2 = fast64 BF16-wire
 };
 Context ctx;
-
-int parseEnvMode() {
-    const char* s = std::getenv("V41_MEGA_TP8_MODE");
-    if (!s || !*s) return 0;
-    if (std::strcmp(s, "exact") == 0 || std::strcmp(s, "1") == 0) return 1;
-    if (std::strcmp(s, "bf16") == 0 || std::strcmp(s, "2") == 0) return 2;
-    return 0;
-}
 
 int report(const char* op, int rc) {
     if (rc != 0) std::fprintf(stderr, "v41 mega_tp8_tp8 %s failed, rc=%d\n", op, rc);
@@ -159,13 +145,6 @@ int checkStream() {
             if (state[i*8 + 1]) return report("CP8 history transfer timeout", -13);
         }
     }
-    if (ctx.paired) {
-        uint32_t state[megamla::kLanes * 8];
-        auto ptr = static_cast<uint8_t*>(ctx.windows[ctx.rank]) + megamla::kBase;
-        CHECK(aclrtMemcpy(state, sizeof(state), ptr, sizeof(state), ACL_MEMCPY_DEVICE_TO_HOST));
-        for (unsigned i = 0; i < megamla::kLanes; ++i)
-            if (state[8*i+1]) return report("MegaMLA pair transfer", -12);
-    }
     uint32_t flags[kFlags];
     CHECK(aclrtMemcpy(flags, sizeof(flags), ctx.windows[ctx.rank], sizeof(flags),
                       ACL_MEMCPY_DEVICE_TO_HOST));
@@ -187,13 +166,6 @@ int checkStream() {
 }
 } // namespace
 
-extern "C" int v41_set_mega_mode(int mode) {
-    std::lock_guard<std::mutex> guard(lock);
-    if (mode < 0 || mode > 2) return -1;
-    ctx.mode = mode;
-    return 0;
-}
-
 extern "C" int v41_init(void* comm, int rank, int world, void* stream) {
     std::lock_guard<std::mutex> guard(lock);
     if (ctx.comm) return report("already initialized", -1);
@@ -201,7 +173,6 @@ extern "C" int v41_init(void* comm, int rank, int world, void* stream) {
     Context next;
     next.comm = comm;
     next.stream = stream;
-    next.mode = parseEnvMode();
     uint32_t size = 0;
     CHECK(HcclGetRankId(next.comm, &next.rank));
     CHECK(HcclGetRankSize(next.comm, &size));
@@ -269,20 +240,6 @@ extern "C" int v41_init(void* comm, int rank, int world, void* stream) {
     return 0;
 }
 
-extern "C" int v41_run(void* fp32, size_t count, void* stream) {
-    std::lock_guard<std::mutex> guard(lock);
-    if (!ctx.comm) return report("not initialized", -6);
-    if (!fp32 || (reinterpret_cast<uintptr_t>(fp32) & 31U) || !count ||
-        count > kRow * kRows || count % kRow) return report("FP32 count or alignment", -7);
-    const auto first = reinterpret_cast<uintptr_t>(fp32);
-    const auto base = reinterpret_cast<uintptr_t>(ctx.windows[ctx.rank]);
-    const uint64_t guard_bytes = ctx.has_all64 ? kEndBytesAll64 : uint64_t(kBytes);
-    if (first < base + guard_bytes && base < first + count * sizeof(float)) return report("window alias", -8);
-    ctx.stream = stream;
-    CHECK(v41_launch(fp32, uint32_t(count), ctx.rank, ctx.windows, stream));
-    return report("launch", aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL));
-}
-
 static int dispatch_project_ffn(void** ptr, unsigned rows, unsigned rank,
                                 float temp, float scale, float eps, float rms,
                                 aclrtStream stream, int mode) {
@@ -295,32 +252,20 @@ static int dispatch_project_ffn(void** ptr, unsigned rows, unsigned rank,
     if (first < base + kEndBytesAll64 && base < first + size_t(rows) * kRow * sizeof(float))
         return report("window alias", -8);
     ctx.stream = stream;
-    if (mode == 1) {
-        CHECK(mega_tp8_launch_comm_exact(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
-    } else if (mode == 2) {
+    if (mode == 2) {
         CHECK(mega_tp8_launch_comm_bf16(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
     } else if (mode == 3) {
         CHECK(mega_tp8_launch_comm_bf16_mx8sh(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
     } else if (mode == 4) {
         CHECK(mega_tp8_launch_comm_bf16_mx4direct(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
+    } else if (mode == 5) {
+        CHECK(mega_tp8_launch_comm_fp32_mx4direct(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
+    } else if (mode == 6) {
+        CHECK(mega_tp8_launch_comm_fp32_fp32fn_mx4direct(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
     } else {
-        CHECK(mega_tp8_launch_comm(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
+        return report("unsupported mode", -9);
     }
     return report("launch", aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL));
-}
-
-extern "C" int project_ffn_tp8(void** ptr, unsigned rows, unsigned rank,
-                               float temp, float scale, float eps, float rms,
-                               aclrtStream stream) {
-    std::lock_guard<std::mutex> guard(lock);
-    return dispatch_project_ffn(ptr, rows, rank, temp, scale, eps, rms, stream, ctx.mode);
-}
-
-extern "C" int project_ffn_tp8_exact(void** ptr, unsigned rows, unsigned rank,
-                                     float temp, float scale, float eps, float rms,
-                                     aclrtStream stream) {
-    std::lock_guard<std::mutex> guard(lock);
-    return dispatch_project_ffn(ptr, rows, rank, temp, scale, eps, rms, stream, 1);
 }
 
 extern "C" int project_ffn_tp8_bf16(void** ptr, unsigned rows, unsigned rank,
@@ -344,6 +289,20 @@ extern "C" int project_ffn_tp8_bf16_mx4direct(void** ptr, unsigned rows, unsigne
     return dispatch_project_ffn(ptr, rows, rank, temp, scale, eps, rms, stream, 4);
 }
 
+extern "C" int project_ffn_tp8_fp32_mx4direct(void** ptr, unsigned rows, unsigned rank,
+                                              float temp, float scale, float eps, float rms,
+                                              aclrtStream stream) {
+    std::lock_guard<std::mutex> guard(lock);
+    return dispatch_project_ffn(ptr, rows, rank, temp, scale, eps, rms, stream, 5);
+}
+
+extern "C" int project_ffn_tp8_fp32_fp32fn_mx4direct(void** ptr, unsigned rows, unsigned rank,
+                                                     float temp, float scale, float eps, float rms,
+                                                     aclrtStream stream) {
+    std::lock_guard<std::mutex> guard(lock);
+    return dispatch_project_ffn(ptr, rows, rank, temp, scale, eps, rms, stream, 6);
+}
+
 extern "C" int v41_check() {
     std::lock_guard<std::mutex> guard(lock);
     return ctx.comm ? checkStream() : -6;
@@ -361,35 +320,12 @@ extern "C" int v41_history_init() {
     return 0;
 }
 
-extern "C" int v41_pair_init() {
-    std::lock_guard<std::mutex> guard(lock);
-    if (!ctx.comm || ctx.min_window_bytes < megamla::kBase + megamla::kBytes) return -12;
-    if (!ctx.paired) {
-        auto ptr = static_cast<uint8_t*>(ctx.windows[ctx.rank]) + megamla::kBase;
-        CHECK(aclrtMemsetAsync(ptr, megamla::kBytes, 0, megamla::kBytes, ctx.stream));
-        CHECK(aclrtSynchronizeStream(ctx.stream));
-        ctx.paired = true;
-    }
-    return 0;
-}
-
 extern "C" int v41_windows(void** out_ptrs, uint32_t* out_rank) {
     std::lock_guard<std::mutex> guard(lock);
     if (!ctx.comm || !out_ptrs) return -6;
     for (uint32_t i = 0; i < kWorld; ++i) out_ptrs[i] = ctx.windows[i];
     if (out_rank) *out_rank = ctx.rank;
     return 0;
-}
-
-extern "C" int v41_allgather_small(void* dst, const void* src, uint32_t count_f32, void* stream) {
-    std::lock_guard<std::mutex> guard(lock);
-    if (!ctx.comm) return report("not initialized", -6);
-    if (!dst || !src || !count_f32 || count_f32 > 64u) return report("allgather_small args", -7);
-    if ((reinterpret_cast<uintptr_t>(dst) & 31U) || (reinterpret_cast<uintptr_t>(src) & 31U))
-        return report("allgather_small align", -7);
-    ctx.stream = stream;
-    CHECK(v41_launch_allgather_small(dst, src, count_f32, ctx.rank, ctx.windows, stream));
-    return report("launch", aclrtPeekAtLastError(ACL_RT_THREAD_LEVEL));
 }
 
 extern "C" int v41_close() {

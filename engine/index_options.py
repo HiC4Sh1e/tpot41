@@ -3,15 +3,15 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 
 
-# Match the evaluated 241bc55 four-kernel, two-packet graph. The caller owns
+# Match the evaluated fa1531f four-kernel, two-packet graph. The caller owns
 # the process during construction. Do not leak flags into later engines.
 FOUR = {"TPOT41_" + k: "1" for k in (
-    "MOE_MX4_DIRECT", "DRAFT_MOE_MX4_DIRECT", "MOE_MX8_SHARED", "MOE_MX4_SHUP",
-    "HEAD_MX4", "FUSE_TARGET_40L", "FUSE_DRAFT_LAYER", "FUSE_DRAFT_CHAIN",
+    "MOE_MX4_DIRECT", "DRAFT_MOE_MX4_DIRECT", "MOE_MX8_SHARED", "MOE_FP32_FN",
+    "DRAFT_L0_LUT", "TARGET_L0_LUT", "FUSE_TARGET_40L", "FUSE_DRAFT_LAYER", "FUSE_DRAFT_CHAIN",
     "FUSE_JE_DRAFT_CHAIN", "FUSE_BOOKEND_PAIRS", "FUSE_VERIFIER_SEED", "FUSE_DRAFT_TAIL_INPUT",
 )}
 FOUR.update({"TPOT41_" + k: "0" for k in (
-    "MOE_MX8_GATE", "FUSE_NORMAL_MOE", "FUSE_NORMAL_CHAIN", "FUSE_INDEXED_MOE",
+    "MOE_BF16_WIRE", "FUSE_NORMAL_MOE", "FUSE_NORMAL_CHAIN", "FUSE_INDEXED_MOE",
 )})
 GATHER_POS = 1024 + 128 * 1024
 HISTORY_POS = 1024 + 256 * 1024
@@ -23,6 +23,7 @@ def four_kernel_defaults(env):
     """Fill only compatible settings and restore the caller's environment."""
     compatible = (env.get("TPOT41_BACKEND", "").strip().lower() in ("", "bisheng")
                   and not env.get("TPOT41_ACC_A5_OPS", "").strip()
+                  and env.get("TPOT41_HC_SHARD", "attn") == "attn"
                   and all(env.get(k, v) == v for k, v in FOUR.items()))
     missing = {k: v for k, v in FOUR.items() if compatible and k not in env}
     try:
@@ -67,8 +68,9 @@ class IndexOptions:
         # checks the live cursor on *each* round, including mid-request crossings.
         gather = auto and serving_capacity - 8 > pos
         mode = env.get("TPOT41_INDEX_KEYS", "shared" if gather else "off")
-        shard = auto and mode == "shared" and serving_capacity - 8 > threshold
-        history = env.get("TPOT41_INDEX_HISTORY", "all" if shard else "off")
+        # Native two-row scoring leaves only 3/3/2 replicas. The measured
+        # incremental cost of another collective erased the history savings.
+        history = env.get("TPOT41_INDEX_HISTORY", "off")
         cp = history_layers(history, threshold)
         if cp and (rows == "1" or env.get("TPOT41_FUSE_TARGET_40L") != "1"):
             raise ValueError("CP8 requires the dedicated 40L graph without row exchange")

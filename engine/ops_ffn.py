@@ -80,7 +80,7 @@ def shard_shared(up: torch.Tensor, down: torch.Tensor, rank: int) -> tuple[torch
 def pack_shared_mxfp8(
     shup: torch.Tensor, shdown: torch.Tensor, dev: torch.device, *, shup_tk: int = 256
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize & NZ-pack shup [576, 5120] (TN=32, TK=256|512) and shdown [5120, 288] (TN=160, TK=128) to MXFP8."""
+    """Quantize & NZ-pack shup [576, 5120] (TN=32, TK=256|512) and shdown [5120, 288->320] (TN=160, TK=128+128+64) to MXFP8."""
     raw_u, sc_u = quantize_e4m3_e8m0(shup.cpu())
     steps = 5120 // shup_tk
     k32 = shup_tk // 32
@@ -89,58 +89,16 @@ def pack_shared_mxfp8(
     sbu = sc_u.reshape(18, 2, 16, steps, k64, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
     shup_mx = torch.cat([bu.reshape(-1), sbu.reshape(-1)], dim=0).to(dev).contiguous()
 
-    w_pad = F.pad(shdown.cpu(), (0, 96))  # [5120, 384]
+    # Zero-loss K=320 (128+128+64) trim: 51,200 B code + 1,600 B scale per AIC (0-ULP vs K=384)
+    w_pad = F.pad(shdown.cpu(), (0, 32))  # [5120, 320]
     raw_d, sc_d = quantize_e4m3_e8m0(w_pad)
     sc_d[:, 9:] = 127
-    bd = raw_d.reshape(32, 10, 16, 3, 4, 32).permute(0, 3, 4, 1, 2, 5).contiguous()
-    sbd = sc_d.reshape(32, 10, 16, 3, 2, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
+    bd = raw_d.reshape(32, 10, 16, 10, 32).permute(0, 3, 1, 2, 4).contiguous()
+    sbd01 = sc_d[:, :8].reshape(32, 10, 16, 2, 2, 2).permute(0, 3, 1, 4, 2, 5).reshape(32, 1280)
+    sbd2 = sc_d[:, 8:].reshape(32, 10, 16, 1, 2).permute(0, 1, 3, 2, 4).reshape(32, 320)
+    sbd = torch.cat([sbd01, sbd2], dim=1).contiguous()
     shdown_mx = torch.cat([bd.reshape(-1), sbd.reshape(-1)], dim=0).to(dev).contiguous()
     return shup_mx, shdown_mx
-
-
-@torch.no_grad()
-def quantize_e2m1_e8m0_ffn(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Quantize [N, K] tensor (K % 32 == 0) to K1-MXFP4 (fp4x2_e2m1_t + e8m0)."""
-    w = weight.float().contiguous()
-    n, k = w.shape
-    blocks = w.view(n, k // 32, 32)
-    peaks = blocks.abs().amax(dim=-1, keepdim=True).clamp(min=1e-10)
-    p_div6 = peaks * 0.1666666567325592
-    exps = ((p_div6.view(torch.int32) + 0x7FFFFF) >> 23).clamp(1, 254)
-    inv_s = ((254 - exps) << 23).to(torch.int32).view(torch.float32)
-    u = blocks.abs() * inv_s
-    c = torch.zeros_like(u, dtype=torch.uint8)
-    c = torch.where(u >= 0.25, torch.tensor(1, dtype=torch.uint8), c)
-    c = torch.where(u >= 0.75, torch.tensor(2, dtype=torch.uint8), c)
-    c = torch.where(u >= 1.25, torch.tensor(3, dtype=torch.uint8), c)
-    c = torch.where(u >= 1.75, torch.tensor(4, dtype=torch.uint8), c)
-    c = torch.where(u >= 2.50, torch.tensor(5, dtype=torch.uint8), c)
-    c = torch.where(u >= 3.50, torch.tensor(6, dtype=torch.uint8), c)
-    c = torch.where(u >= 5.00, torch.tensor(7, dtype=torch.uint8), c)
-    sgn = (blocks < 0).to(torch.uint8) << 3
-    nib = (c | sgn).view(n, k // 2, 2)
-    packed = (nib[..., 0] | (nib[..., 1] << 4)).contiguous()
-    return packed, exps.squeeze(-1).to(torch.uint8).contiguous()
-
-
-@torch.no_grad()
-def pack_shared_mxfp4_shup(shup: torch.Tensor, dev: torch.device) -> torch.Tensor:
-    """Quantize & NZ-pack shup [576, 5120] (18 x TN=32, 10 x TK=512) to K1-MXFP4."""
-    raw, sc = quantize_e2m1_e8m0_ffn(shup.cpu())
-    b_mx = raw.reshape(18, 32, 10, 8, 32).permute(0, 2, 3, 1, 4).contiguous()
-    sb_mx = sc.reshape(18, 2, 16, 10, 8, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
-    return torch.cat([b_mx.reshape(-1), sb_mx.reshape(-1)], dim=0).to(dev).contiguous()
-
-
-@torch.no_grad()
-def pack_gate_mxfp8(gate: torch.Tensor, dev: torch.device) -> torch.Tensor:
-    """Quantize & NZ-pack moe_gate [384, 5120] into 10x(TN=32,TK=256) + 4x(TN=16,TK=256) MXFP8 panels."""
-    raw_g, sc_g = quantize_e4m3_e8m0(gate.cpu())
-    bm = raw_g[:320].reshape(10, 2, 16, 20, 8, 32).permute(0, 3, 4, 1, 2, 5).contiguous()
-    bt = raw_g[320:].reshape(4, 1, 16, 20, 8, 32).permute(0, 3, 4, 1, 2, 5).contiguous()
-    sbm = sc_g[:320].reshape(10, 2, 16, 20, 4, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
-    sbt = sc_g[320:].reshape(4, 1, 16, 20, 4, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
-    return torch.cat([bm.reshape(-1), bt.reshape(-1), sbm.reshape(-1), sbt.reshape(-1)], dim=0).to(dev).contiguous()
 
 
 def nd_to_mx80(w: torch.Tensor, s: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -291,43 +249,39 @@ def _redistribute_sym288_mx4direct(
         wq2 = u8_13.view(48, 2, 8, 288, D // 2).permute(2, 0, 1, 3, 4).contiguous()
         ws2 = s8_13.view(48, 2, 8, 288, D // 32).permute(2, 0, 1, 3, 4).contiguous()
 
-        # W13 main 512 ch (4 tiles of TN=128, TK=512 -> 10 steps x 8 kblks x 128 x 32 B)
-        bm_s = wq2[:, :, :, :256, :].reshape(8, 48, 4, 128, 10, 8, 32).permute(0, 1, 2, 4, 5, 3, 6).reshape(8, -1).contiguous()
-        bm_r = torch.empty_like(bm_s)
-        dist.all_to_all_single(bm_r, bm_s)
-        del bm_s
-
-        # W13 tail 64 ch (1 tile of TN=64, TK=512 -> 10 steps x 8 kblks x 64 x 32 B)
-        bt_s = wq2[:, :, :, 256:, :].reshape(8, 48, 64, 10, 8, 32).permute(0, 1, 3, 4, 2, 5).reshape(8, -1).contiguous()
+        # W13 uniform 6 x TN=96 tiles/expert, TK=512 (10 steps):
+        # Preserve [gate[0..255], up[0..255], gate[256..287], up[256..287]] column order (0-ULP, ZERO AIV changes!)
+        # Merged 26,112 B b+sb super-packet (1,536 B scales + 24,576 B weights = 51 * 512 B, 0% padding)
+        wq_ord = torch.cat(
+            [wq2[:, :, 0, :256, :], wq2[:, :, 1, :256, :], wq2[:, :, 0, 256:, :], wq2[:, :, 1, 256:, :]], dim=2
+        )
         del wq2
-        bt_r = torch.empty_like(bt_s)
-        dist.all_to_all_single(bt_r, bt_s)
-        del bt_s
-        b = torch.cat([bm_r.reshape(-1), bt_r.reshape(-1)], dim=0).view(spec["b"][1])
-        del bm_r, bt_r
-
-        # W13 main/tail scales: [8, 48, tiles, Steps=10, TN/16, KBlks=8, 16, 2]
-        sbm_s = ws2[:, :, :, :256, :].reshape(8, 48, 4, 8, 16, 10, 8, 2).permute(0, 1, 2, 5, 3, 6, 4, 7).reshape(8, -1).contiguous()
-        sbm_r = torch.empty_like(sbm_s)
-        dist.all_to_all_single(sbm_r, sbm_s)
-        del sbm_s
-        sbt_s = ws2[:, :, :, 256:, :].reshape(8, 48, 4, 16, 10, 8, 2).permute(0, 1, 4, 2, 5, 3, 6).reshape(8, -1).contiguous()
+        bm_w = wq_ord.reshape(8, 48, 6, 96, 10, 8, 32).permute(0, 1, 2, 4, 5, 3, 6).reshape(8, 48, 6, 10, 24576)
+        del wq_ord
+        ws_ord = torch.cat(
+            [ws2[:, :, 0, :256, :], ws2[:, :, 1, :256, :], ws2[:, :, 0, 256:, :], ws2[:, :, 1, 256:, :]], dim=2
+        )
         del ws2
-        sbt_r = torch.empty_like(sbt_s)
-        dist.all_to_all_single(sbt_r, sbt_s)
-        del sbt_s
-        sb = torch.cat([sbm_r.reshape(-1), sbt_r.reshape(-1)], dim=0).view(spec["sb"][1])
-        del sbm_r, sbt_r
+        bm_s = ws_ord.reshape(8, 48, 6, 6, 16, 10, 8, 2).permute(0, 1, 2, 5, 3, 6, 4, 7).reshape(8, 48, 6, 10, 1536)
+        del ws_ord
+        bmp_s = torch.cat([bm_s, bm_w], dim=-1).reshape(8, -1).contiguous()
+        del bm_s, bm_w
+        bmp_r = torch.empty_like(bmp_s)
+        dist.all_to_all_single(bmp_r, bmp_s)
+        del bmp_s
+        b = bmp_r.reshape(-1)
+        del bmp_r
+        sb = torch.empty((64,), dtype=U8, device=w13_q.device)
 
-        # W2: K=288 -> zero-padded K=320, TN=160 (32 tiles, 5 kblks x 160 x 32 B = 25,600 B per [expert, n_tile])
+        # W2: K=288 -> zero-padded K=320, contiguous TN=80 per wave (32 blk x 2 waves x 5 kblks x 80 x 32 B = 12,800 B)
         u8_2, s8_2 = w2_q.view(U8), w2_s.view(U8)
         w2q = F.pad(u8_2.view(48, D, 8, 144).permute(2, 0, 1, 3), (0, 16), value=0).contiguous()
-        db_s = w2q.view(8, 48, 32, 160, 5, 32).permute(0, 1, 2, 4, 3, 5).reshape(8, -1).contiguous()
+        db_s = w2q.view(8, 48, 32, 2, 80, 5, 32).permute(0, 1, 2, 3, 5, 4, 6).reshape(8, -1).contiguous()
         del w2q
         db_r = torch.empty_like(db_s)
         dist.all_to_all_single(db_r, db_s)
         del db_s
-        db = db_r.view(384, 32, 25600)
+        db = db_r.view(384, 32, 2, 12800)
 
         w2s = F.pad(s8_2.view(48, D, 8, 9).permute(2, 0, 1, 3), (0, 1), value=127).contiguous()
         dsb_s = w2s.view(8, 48, 32, 10, 16, 5, 2).permute(0, 1, 2, 3, 5, 4, 6).reshape(8, -1).contiguous()
@@ -439,14 +393,15 @@ class TargetMoE:
         self.lib = ctypes.CDLL(str(path))
         self.use_mx4_direct = os.environ.get("TPOT41_MOE_MX4_DIRECT", "0") == "1"
         self.use_mx8_shared = os.environ.get("TPOT41_MOE_MX8_SHARED", "1" if self.use_mx4_direct else "0") == "1"
-        self.use_mx4_shup = (
-            self.use_mx4_direct and self.use_mx8_shared and (os.environ.get("TPOT41_MOE_MX4_SHUP", "1") == "1")
-        )
-        self.use_mx8_gate = self.use_mx4_direct and self.use_mx8_shared and (
-            os.environ.get("TPOT41_MOE_MX8_GATE", "0") == "1"
-        )
+        self.use_bf16_wire = os.environ.get("TPOT41_MOE_BF16_WIRE", "0") == "1"
+        self.use_fp32_fn = os.environ.get("TPOT41_MOE_FP32_FN", "1") == "1"
         if self.use_mx4_direct:
-            self.fn = self.lib.project_ffn_tp8_bf16_mx4direct
+            if self.use_fp32_fn:
+                self.fn = self.lib.project_ffn_tp8_fp32_fp32fn_mx4direct
+            elif self.use_bf16_wire:
+                self.fn = self.lib.project_ffn_tp8_bf16_mx4direct
+            else:
+                self.fn = self.lib.project_ffn_tp8_fp32_mx4direct
         elif self.use_mx8_shared:
             self.fn = self.lib.project_ffn_tp8_bf16_mx8sh
         else:
@@ -470,17 +425,11 @@ class TargetMoE:
             m.up = m.down = None
 
             shup, shdown = shard_shared(m.shared13, m.shared2, self.rank)
-            if self.use_mx4_shup:
-                _, shdown = pack_shared_mxfp8(shup, shdown, dev, shup_tk=512)
-                shup = pack_shared_mxfp4_shup(shup, dev)
-            elif self.use_mx8_shared:
+            if self.use_mx8_shared:
                 shup, shdown = pack_shared_mxfp8(shup, shdown, dev, shup_tk=512 if self.use_mx4_direct else 256)
             m.shared13 = m.shared2 = None
 
-            if getattr(self, "use_mx8_gate", False):
-                gate = pack_gate_mxfp8(m.gate, dev)
-            else:
-                gate = m.gate.to(BF).contiguous()
+            gate = m.gate.to(BF).contiguous()
             m.gate = None
             bias = _alloc_aligned((768,), FP, dev, 64)
             bias.zero_()
@@ -496,7 +445,7 @@ class TargetMoE:
                 sb=sb,
                 db=db,
                 dsb=dsb,
-                fn=(hc.fn.to(BF).contiguous() if self.use_mx4_direct else hc.fn),
+                fn=(hc.fn.to(BF).contiguous() if (self.use_mx4_direct and not self.use_fp32_fn) else hc.fn),
                 base=hc.base,
                 scale=hc.scale,
                 norm=hc.norm,
@@ -509,10 +458,8 @@ class TargetMoE:
                     shape = (2, D // 256, 128)
                 elif self.use_mx4_direct and self.use_mx8_shared and key == "xq":
                     dtype, shape = U8, (81920 + 2560,)
-                elif self.use_mx4_shup and key == "shared_up":
-                    shape = (12, 2 * (H // 8))
                 elif self.use_mx4_direct and self.use_mx8_shared and key == "mid":
-                    dtype, shape = U8, (6144 + 192,)
+                    dtype, shape = U8, (5120 + 160,)
                 buf = _alloc_aligned(shape, dtype, dev, 64 if key == "ids" else 32)
                 if key in ("a", "da"):
                     buf.zero_()
@@ -521,11 +468,9 @@ class TargetMoE:
                 elif self.use_mx4_direct and self.use_mx8_shared and key == "xq":
                     buf[:81920].zero_()
                     buf[81920:].fill_(127)
-                elif self.use_mx4_shup and key == "shared_up":
-                    shape = (12, 2 * (H // 8))
                 elif self.use_mx4_direct and self.use_mx8_shared and key == "mid":
-                    buf[:6144].zero_()
-                    buf[6144:].fill_(127)
+                    buf[:5120].zero_()
+                    buf[5120:].fill_(127)
                 v[key] = buf
 
             ptrs = (ctypes.c_void_p * 39)()
@@ -723,10 +668,7 @@ class DraftMoE:
 
             shup, shdown = shard_shared(m.shared13, m.shared2, self.rank)
             m.shared13 = m.shared2 = None
-            if getattr(self, "use_mx8_gate", False):
-                gate = pack_gate_mxfp8(m.gate, dev)
-            else:
-                gate = m.gate.to(BF).contiguous()
+            gate = m.gate.to(BF).contiguous()
             m.gate = None
             bias = _alloc_aligned((128,), FP, dev, 64)
             bias.copy_(m.bias.float())

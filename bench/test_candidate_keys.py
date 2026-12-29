@@ -68,21 +68,23 @@ class CandidateTests(unittest.TestCase):
                 newest=(pos+r)//8
                 a[r,rng.choice(newest,2047,replace=False)]=True
                 a[r,newest]=True
-            ids,keep=compact(a)
-            self.assertLessEqual(len(ids),12800)
-            self.assertEqual(len(ids)%8,0)
-            logical=(8*ids[:,None]+np.arange(8)).reshape(-1)
-            compact_pos=pos+(len(ids)-blocks)*8
-            for r in range(6):
-                expected=np.flatnonzero(a[r].repeat(8)[:pos+r+1])
-                seen=compact_pos+r+1
-                live=keep[r].repeat(8)[:seen]
-                actual=logical[:seen][live]
-                np.testing.assert_array_equal(actual,expected)
-                # Includes tied scores at the selection boundary.
-                score=rng.integers(0,5,size=pos+6)
-                got=choose(np.where(live,score[logical[:seen]],-1),logical[:seen])
-                np.testing.assert_array_equal(got,choose(score[expected],expected))
+            for lo in (0,2,4):
+                count=(pos+lo+9)//8
+                ids,keep=compact(a[lo:lo+2,:count])
+                self.assertLessEqual(len(ids),4608)
+                self.assertEqual(len(ids)%8,0)
+                logical=(8*ids[:,None]+np.arange(8)).reshape(-1)
+                compact_pos=pos+(len(ids)-count)*8
+                for r in (lo,lo+1):
+                    expected=np.flatnonzero(a[r].repeat(8)[:pos+r+1])
+                    seen=compact_pos+r+1
+                    live=keep[r-lo].repeat(8)[:seen]
+                    actual=logical[:seen][live]
+                    np.testing.assert_array_equal(actual,expected)
+                    # Includes tied scores at the selection boundary.
+                    score=rng.integers(0,5,size=pos+6)
+                    got=choose(np.where(live,score[logical[:seen]],-1),logical[:seen])
+                    np.testing.assert_array_equal(got,choose(score[expected],expected))
 
     def test_all_equal_disjoint_and_clustered(self):
         for stride in [0,2048,63]:

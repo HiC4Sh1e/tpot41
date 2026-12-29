@@ -26,7 +26,7 @@ Usage: build.sh [--backend bisheng|acc-a5] [acc-a5 extra args...]
 Options:
   --backend bisheng|acc-a5   Select compiler backend (default: $TPOT41_BACKEND or bisheng).
                              When acc-a5 is selected, extra arguments are forwarded to
-                             csrc/build_acc_a5.py (e.g. --ops spec,vocab,hc,attn_indexed).
+                             csrc/build_acc_a5.py (e.g. --ops spec,vocab,attn_indexed).
 EOF
             exit 0
             ;;
@@ -158,16 +158,14 @@ if [[ "${TPOT41_BUILD_KEYS:-1}" == 1 ]]; then
 fi
 if [[ "${TPOT41_BUILD_KEYS:-0}" == 1 ]]; then
     build_one fused_target_40l_probe -DTPOT41_CANDIDATE_KEYS=1 -DTPOT41_CANDIDATE_CLOCK=1 "${MTE_FLAGS[@]}" "$DIR/fused_target_40l.asc" "${ACL_LIBS[@]}" & pids+=($!)
-    build_one fused_target_40l_rows -DTPOT41_FUSED_ROWS=1 "${MTE_FLAGS[@]}" "$DIR/fused_target_40l.asc" "${ACL_LIBS[@]}" & pids+=($!)
 fi
 build_one moe          "${MTE_FLAGS[@]}" "$DIR/moe_host.cpp" "$DIR/moe.asc" "${HCCL_LIBS[@]}" & pids+=($!)
 build_one draft_ffn    "${MTE_FLAGS[@]}" "$DIR/draft_ffn_host.cpp" "$DIR/draft_ffn.asc" "${HCCL_LIBS[@]}" & pids+=($!)
-build_one input        "${MTE_FLAGS[@]}" "$DIR/input_host.cpp" "$DIR/input.asc" "${HCCL_LIBS[@]}" & pids+=($!)
+build_one input        "${MTE_FLAGS[@]}" "$DIR/input.asc" "${ACL_LIBS[@]}" & pids+=($!)
 build_one attn_normal  "$DIR/attn_normal.asc"  "${ACL_LIBS[@]}" & pids+=($!)
 build_one attn_indexed "$DIR/attn_indexed.asc" "${ACL_LIBS[@]}" & pids+=($!)
 build_one draft_attn   "$DIR/draft_attn.asc"   "${ACL_LIBS[@]}" & pids+=($!)
 build_one epilogue     "$DIR/epilogue.asc"     "${ACL_LIBS[@]}" & pids+=($!)
-build_one hc           "$DIR/hc.asc"           "${ACL_LIBS[@]}" & pids+=($!)
 build_one spec         "$DIR/spec.asc"         "${ACL_LIBS[@]}" & pids+=($!)
 build_one vocab        "$DIR/vocab.asc"        "${ACL_LIBS[@]}" & pids+=($!)
 build_one comm         "$DIR/comm.asc"         "${ACL_LIBS[@]}" & pids+=($!)

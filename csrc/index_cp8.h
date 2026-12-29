@@ -7,16 +7,18 @@ namespace tp41_cp8 {
 struct Part { unsigned first, count; };
 __aicore__ inline Part part(unsigned visible, unsigned rank) {
     const unsigned tiles = (visible + 127u) / 128u;
-    const unsigned start = (tiles * rank / 8u) * 128u;
-    const unsigned stop = (tiles * (rank + 1u) / 8u) * 128u;
+    const unsigned replicas = rank % 3u == 2u ? 2u : 3u;
+    const unsigned slot = rank / 3u;
+    const unsigned start = (tiles * slot / replicas) * 128u;
+    const unsigned stop = (tiles * (slot + 1u) / replicas) * 128u;
     const unsigned end = ((visible + 63u) / 64u) * 64u;
     return {start, (stop < end ? stop : end) - start};
 }
 
 __aicore__ inline Part stripe(Part p, unsigned lane) {
     const unsigned tiles = p.count / 64u;
-    const unsigned first = (tiles * lane / 8u) * 64u;
-    return {p.first + first, (tiles * (lane + 1u) / 8u) * 64u - first};
+    const unsigned first = (tiles * lane / 32u) * 64u;
+    return {p.first + first, (tiles * (lane + 1u) / 32u) * 64u - first};
 }
 
 // BF16 ordering codes of *visible* C1/C2 keys have exactly 16 bits. No
@@ -78,42 +80,41 @@ __aicore__ inline void exchange(__gm__ uint32_t** wins, unsigned rank,
     // AIC continues into the original WQ_B / WA preload while AIVs transfer.
     if ASC_IS_AIV {
         const unsigned pid = block_idx * 2u + asc_get_sub_block_id();
-        const unsigned lane = pid & 7u;
-        const unsigned peer = pid >> 3;
+        const unsigned lane = pid & 31u;
+        const unsigned half = pid >> 5u;
+        const unsigned group = rank % 3u;
+        const unsigned other = half + (half >= rank / 3u ? 1u : 0u);
+        const unsigned peer = group + 3u * other;
+        const unsigned row = group * 2u;
         auto wire = (__ubuf__ uint16_t*)asc_get_phy_buf_addr(0);
-        auto wide = (__ubuf__ uint32_t*)asc_get_phy_buf_addr(6u * MaxLane * 2u);
+        auto wide = (__ubuf__ uint32_t*)asc_get_phy_buf_addr(4u * MaxLane);
         const uint64_t ctrl = asc_get_ctrl();
         asc_set_ctrl(ctrl & ~(1ULL << 49));
         asc_sync_pipe(PIPE_ALL);
-        if (peer < 6u) {
-            const Part mine = stripe(part(visible, rank), lane);
-            auto src = (__gm__ uint32_t*)codes + peer * pad + mine.first;
-            auto dst = base(wins[rank]) + Control + lane * SlotBytes + peer * mine.count * 2u;
-            asc_copy_gm2ub_align(wide, src, mine.count * 4u);
-            asc_sync_pipe(PIPE_ALL);
-            pack(wire, wide, mine.count);
-            asc_sync_pipe(PIPE_ALL);
-            asc_copy_ub2gm_align(dst, (__ubuf__ uint8_t*)wire, mine.count * 2u);
-        }
+        const Part mine = stripe(part(visible, rank), lane);
+        auto src = (__gm__ uint32_t*)codes + (row + half) * pad + mine.first;
+        auto dst = base(wins[rank]) + Control + lane * SlotBytes + half * mine.count * 2u;
+        asc_copy_gm2ub_align(wide, src, mine.count * 4u);
+        asc_sync_pipe(PIPE_ALL);
+        pack(wire, wide, mine.count);
+        asc_sync_pipe(PIPE_ALL);
+        asc_copy_ub2gm_align(dst, (__ubuf__ uint8_t*)wire, mine.count * 2u);
         ag_rendezvous_aiv_only();
-        if (lane == 0u && peer != rank) fence<false>(wins, rank, peer);
+        if (lane == 0u && peer < 8u) fence<false>(wins, rank, peer);
         ag_rendezvous_aiv_only();
-        if (peer != rank) {
+        if (peer < 8u) {
             const Part p = stripe(part(visible, peer), lane);
-            auto src = base(wins[peer]) + Control + lane * SlotBytes;
-            asc_copy_gm2ub_align((__ubuf__ uint8_t*)wire, src, p.count * 12u);
+            auto remote = base(wins[peer]) + Control + lane * SlotBytes;
+            asc_copy_gm2ub_align((__ubuf__ uint8_t*)wire, remote, p.count * 4u);
             asc_sync_pipe(PIPE_ALL);
-            for (unsigned r = 0; r < 6u; r += 2u) {
-                widen(wide, wire + r * p.count, 2u * p.count);
-                asc_sync_pipe(PIPE_ALL);
-                asc_copy_ub2gm_align((__gm__ uint32_t*)codes + r * pad + p.first,
-                                     wide, 2u, p.count * 4u, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM,
-                                     pad * 4u, p.count * 4u);
-                asc_sync_pipe(PIPE_ALL);
-            }
+            widen(wide, wire, 2u * p.count);
+            asc_sync_pipe(PIPE_ALL);
+            asc_copy_ub2gm_align((__gm__ uint32_t*)codes + row * pad + p.first,
+                                 wide, 2u, p.count * 4u, asc_store_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                 pad * 4u, p.count * 4u);
         }
         ag_rendezvous_aiv_only();
-        if (lane == 0u && peer != rank) fence<true>(wins, rank, peer);
+        if (lane == 0u && peer < 8u) fence<true>(wins, rank, peer);
         ag_rendezvous_aiv_only();
         asc_set_ctrl(ctrl);
     }

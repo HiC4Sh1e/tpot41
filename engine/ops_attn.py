@@ -48,6 +48,17 @@ def pack_mx8_weight(w: torch.Tensor, tn: int) -> tuple[torch.Tensor, torch.Tenso
 
 
 @torch.no_grad()
+def pack_bf16_weight_nz(w: torch.Tensor, tn: int) -> torch.Tensor:
+    """Pack [N, K] BF16 weight into contiguous Ascend A5 NZ fractal tiles [N/tn, K/16, tn/16, 16, 16]."""
+    if w.ndim == 3 and w.size(0) == 1:
+        w = w[0]
+    w_bf16 = w.to(torch.bfloat16).contiguous()
+    n, k = w_bf16.shape
+    nt, k16, n16 = n // tn, k // 16, tn // 16
+    return w_bf16.reshape(nt, n16, 16, k16, 16).permute(0, 3, 1, 2, 4).contiguous()
+
+
+@torch.no_grad()
 def pack_fn_dual(fn: torch.Tensor) -> torch.Tensor:
     hi = fn.to(torch.bfloat16)
     lo = (fn.float() - hi.float()).to(torch.bfloat16)
@@ -69,10 +80,6 @@ class NormalAttn:
         path = get_lib_path("libattn_normal.so", so_path)
         self.lib = ctypes.CDLL(str(path))
         p, u, f = ctypes.c_void_p, ctypes.c_uint, ctypes.c_float
-        self.fn_comm = self.lib.ag_run_cursor_mx8_comm
-        self.fn_comm.argtypes = [p] * 18 + [u] * 4 + [f, u, u, ctypes.POINTER(p), p]
-        self.fn_comm.restype = ctypes.c_int
-
         self.fn_hc_comm = self.lib.ag_run_hc_cursor_mx8_comm
         self.fn_hc_comm.argtypes = [
             ctypes.POINTER(p), p, u, u, u, u, u, f, u, f, f, u, u, u, ctypes.POINTER(p), p
@@ -124,31 +131,6 @@ class NormalAttn:
                     torch.empty((6, 1, 4, 4), dtype=torch.float32, device=dev),
                 ),
             )
-            a._out_f32 = a._hc_state["out"]
-
-    def run_standalone(self, attn, x: torch.Tensor, pos: int, cursor: torch.Tensor) -> torch.Tensor:
-        """Run Normal Attention without Stage-0 mHC (used on Layer 1 Engram)."""
-        w, mxw = attn.w, attn._mx8
-        cp = attn.shared["spec_kv"] if attn.r else attn.ring
-        ncp = 512 if attn.r else 0
-        cp_stride = int(cp.stride(1)) if attn.r else 0
-        out = attn._out_f32
-        rc = self.fn_comm(
-            x.data_ptr(),
-            mxw["b_in"].data_ptr(), mxw["sb_in"].data_ptr(),
-            w["q_norm.weight"].data_ptr(), w["kv_norm.weight"].data_ptr(),
-            mxw["b_q"].data_ptr(), mxw["sb_q"].data_ptr(),
-            mxw["b_a"].data_ptr(), mxw["sb_a"].data_ptr(),
-            mxw["b_b"].data_ptr(), mxw["sb_b"].data_ptr(),
-            attn.ring.data_ptr(), cp.data_ptr(), attn.table.data_ptr(), w["attn_sink"].data_ptr(),
-            out.data_ptr(), self.ws.data_ptr(), cursor.data_ptr(),
-            int(pos), int(ncp), int(cp_stride), 6, float(attn.c.norm_eps), 9,
-            self.rank, self.windows, self.stream,
-        )
-        if rc != 0:
-            raise RuntimeError(f"NormalAttn.run_standalone failed ({rc})")
-        attn.batch, attn.next_pos = 1, pos + 6
-        return out
 
     def run_fused_hc(
         self,
@@ -304,10 +286,6 @@ class IndexedAttn:
         self.lib = ctypes.CDLL(str(path))
         p, u, f = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_float
 
-        self.fn_comm = self.lib.run_indexed_cursor_mx8_comm
-        self.fn_comm.argtypes = [p] * 48 + [u, u, u, f, u, u, u] + [p] * 8 + [p]
-        self.fn_comm.restype = ctypes.c_int
-
         self.fn_hc_comm = self.lib.run_indexed_hc_cursor_mx8_comm
         self.fn_hc_comm.argtypes = [p] * 62 + [u, u, u, f, u, u, u, f, f, u, u] + [p] * 8 + [p]
         self.fn_hc_comm.restype = ctypes.c_int
@@ -358,14 +336,9 @@ class IndexedAttn:
             )
             comp_mx8 = None
             if source == 1:
-                cw = a.w["compressor.wkv.weight"]
-                res = _try_pack_raw_mx8(raw_mx, ("compressor.wkv",), tuple(cw.shape), 16, dev) or pack_mx8_weight(cw, 16)
-                comp_mx8 = torch.cat([res[0].reshape(-1), res[1].reshape(-1)], dim=0).contiguous()
+                comp_mx8 = pack_bf16_weight_nz(a.w["compressor.wkv.weight"], 16)
             elif source == 2:
-                res = _try_pack_raw_mx8(
-                    raw_mx, ("compressor.wkv", "compressor.wgate"), tuple(a.pool.shape), 32, dev
-                ) or pack_mx8_weight(a.pool, 32)
-                comp_mx8 = torch.cat([res[0].reshape(-1), res[1].reshape(-1)], dim=0).contiguous()
+                comp_mx8 = pack_bf16_weight_nz(a.pool, 32)
             raw_mx.clear()
 
             mx_ws = torch.zeros((self.MXWS_BYTES,), device=dev, dtype=torch.uint8)
@@ -485,17 +458,6 @@ class IndexedAttn:
         attn.shared["spec_kv"] = st["picked"]
         attn.batch, attn.next_pos = 1, pos + 6
 
-    def run_standalone(
-        self, attn, x: torch.Tensor, pos: int, cursor: torch.Tensor, graph_tail: torch.Tensor | None
-    ) -> torch.Tensor:
-        """Run Indexed Attention without Stage-0 mHC (used on Layer 14 Engram)."""
-        source, bank, keys, allowed, attn_ptrs, scalars = self._build_args(attn, x, pos, cursor, graph_tail)
-        rc = self.fn_comm(*attn_ptrs, *scalars, self.rank, *self.win_tuple, self.stream)
-        if rc != 0:
-            raise RuntimeError(f"IndexedAttn.run_standalone failed ({rc})")
-        self._finish_shared(attn, source, pos, bank, keys, allowed)
-        return attn._state["out_f32_16"][:6].unsqueeze(0)
-
     def run_fused_hc(
         self,
         hc,
@@ -526,7 +488,7 @@ class IndexedAttn:
 
         source, bank, keys, allowed, attn_ptrs, scalars = self._build_args(attn, y_1x6, pos, cursor, graph_tail)
         hc_tensors = (
-            h_c, pre_c, hc._fn_dual,
+            h_c, pre_c, hc.fn,
             x_in, post_in, comb_in,
             res_out, st["hc_tmp"],
             hc.base, hc._scale_pad, hc.norm,
@@ -566,7 +528,7 @@ class IndexedAttn:
 
         source, bank, keys, allowed, attn_ptrs, scalars = self._build_args(attn, y_1x6, pos, cursor, graph_tail)
         hc_tensors = (
-            h_c, pre_c, hc._fn_dual,
+            h_c, pre_c, hc.fn,
             x_in, post_in, comb_in,
             res_out, st["hc_tmp"],
             hc.base, hc._scale_pad, hc.norm,
