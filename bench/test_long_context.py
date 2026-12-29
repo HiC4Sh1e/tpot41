@@ -15,6 +15,7 @@ class LongContext(TestCase):
     def test_metadata_and_reserved_decode(self):
         src = Path(__file__).resolve().parents[1] / "csrc" / "attn_indexed.asc"
         stride = int(re.search(r"kIndexedMetaStride = (\d+)u", src.read_text(encoding="utf8"))[1])
+        self.assertGreaterEqual(stride, 448 + 1048576 // 8)
         cap = 526336
         positions = np.arange(1024, cap-8+1)
         for ratio in (1, 2):

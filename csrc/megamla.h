@@ -110,7 +110,7 @@ __aicore__ inline void exchange_rows(__gm__ uint32_t** wins, unsigned rank,
 } // namespace megamla
 
 template<bool LI, bool Wide = false, int LocalSource = -1, bool RowSplit = false, bool Bracket = false,
-         int Short = 0>
+         int Short = 0, bool Many = false>
 __global__ __mix__(1, 2) __schedmode__(1) void megamla_pair(
         __gm__ uint8_t* h_u8, __gm__ float* pre_in_gm, __gm__ uint8_t* fn_dual_u8,
         __gm__ uint8_t* x_ffn_u8, __gm__ float* post_in_gm, __gm__ float* comb_in_gm,
@@ -152,7 +152,7 @@ __global__ __mix__(1, 2) __schedmode__(1) void megamla_pair(
     constexpr bool Local = LocalSource >= 0;
     constexpr bool Index = LI || Local;
     constexpr int Front = Local ? LocalSource : (LI ? -1 : 0);
-    static_assert(!RowSplit || (Local && LocalSource != 1));
+    static_assert(!RowSplit || Local);
     // Joint-Q bank 0 is Q-B, bank 1 is LI-Q on odd ranks, partner Q-B on
     // even ranks. The front's redundant IQ pack on MLA is not consumed.
     if (h_u8 != nullptr) {
@@ -189,7 +189,7 @@ __global__ __mix__(1, 2) __schedmode__(1) void megamla_pair(
         if constexpr (Short >= 5) ag_rendezvous_aiv_only();
         else ag_rendezvous();
         ML_MARK(3);
-        ag_blocks_select_mx8_overlap_body<LocalSource, 0, false, RowSplit, Bracket, Short>(
+        ag_blocks_select_mx8_overlap_body<LocalSource, 0, false, RowSplit, Bracket, Short, Many>(
             codes, allowed, picks, hist_gm, meta_gm, pos, src, pad,
             ring_u8, new_kv_u8, kv_ring_u8, mx_ws, b_jq, sb_jq, joint_q_16,
             table, q_rot16_u8, b_wa, sb_wa, b_wb, sb_wb, true, false, group);
@@ -386,6 +386,22 @@ extern "C" int run_megamla_v3(
         if (source == 1u) { ML_LAUNCH(false, false, 1, false, false, 3) }
         else if (source == 2u) { ML_LAUNCH(false, false, 2, false, false, 3) }
         else { ML_LAUNCH(false, false, 0, false, false, 3) }
+    } else if (variant == 18u || variant == 19u) {
+        // L20 produces each rank's local allow rows. All four readers use
+        // the very same row_pair(rank). Only picks cross the TP8 fabric.
+        if (source == 1u) { ML_LAUNCH(false, false, 1, true, false, 1) }
+        else if (source == 2u) {
+            if (variant == 19u) { ML_LAUNCH(false, false, 2, true, false, 1, true) }
+            else { ML_LAUNCH(false, false, 2, true, false, 1) }
+        } else {
+            if (variant == 19u) { ML_LAUNCH(false, false, 0, true, false, 1, true) }
+            else { ML_LAUNCH(false, false, 0, true, false, 1) }
+        }
+    } else if (variant == 17u) {
+        // Preserve V11 scoring, L20 block maxima, exchange and materialization.
+        if (source == 1u) { ML_LAUNCH(false, false, 1, false, false, 1) }
+        else if (source == 2u) { ML_LAUNCH(false, false, 2, true, false, 1, true) }
+        else { ML_LAUNCH(false, false, 0, true, false, 1, true) }
     } else if (variant == 11u) {
         // Long sequences: keep row-sharded scoring and send each lane's
         // final contiguous IDs directly into the exchange buffer.
@@ -433,3 +449,6 @@ extern "C" int run_megamla_v3(
 #undef ML_LAUNCH
     return 0;
 }
+
+extern "C" int ds41_local_allow_rows() { return 2; }
+extern "C" int ds41_index_select_workers() { return 30; }

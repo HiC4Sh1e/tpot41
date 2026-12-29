@@ -283,7 +283,7 @@ static int dispatch_project_ffn(void** ptr, unsigned rows, unsigned rank,
         return report("window alias", -8);
     ctx.stream = stream;
     if (batch > 1u) {
-        CHECK(mega_tp8_launch_batch_bf16(ptr, batch, rank, temp, scale, eps, rms, ctx.windows, stream));
+        CHECK(mega_tp8_launch_batch_bf16(ptr, batch | (unsigned(mode - 2) << 8), rank, temp, scale, eps, rms, ctx.windows, stream));
     } else if (mode == 1) {
         CHECK(mega_tp8_launch_comm_exact(ptr, rows, rank, temp, scale, eps, rms, ctx.windows, stream));
     } else if (mode == 2) {
@@ -321,6 +321,14 @@ extern "C" int project_ffn_tp8_batch_bf16(void** ptr, unsigned batch, unsigned r
     if (batch != 2u && batch != 4u && batch != 8u) return report("invalid target batch", -7);
     std::lock_guard<std::mutex> guard(lock);
     return dispatch_project_ffn(ptr, 6u, rank, temp, scale, eps, rms, stream, 2, batch);
+}
+
+extern "C" int project_ffn_tp8_dual(void** ptr, unsigned batch, unsigned rank,
+        float temp, float scale, float eps, float rms, aclrtStream stream, unsigned variant) {
+    if ((batch != 2u && batch != 4u && batch != 8u) || variant != 1u)
+        return report("invalid paired variant", -7);
+    std::lock_guard<std::mutex> guard(lock);
+    return dispatch_project_ffn(ptr, 6u, rank, temp, scale, eps, rms, stream, 2 + variant, batch);
 }
 
 extern "C" int v41_check() {

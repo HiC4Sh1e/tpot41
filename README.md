@@ -1,3 +1,7 @@
+## HybridInfer 多批页池专用分支
+
+`release/hybridinfer-batch` 在 [ace7c32](https://github.com/HiC4Sh1e/tpot41/tree/ace7c32d8d1e7c7d2a262bc83f5e4ce5f8297bad) 上直接集成 [1M 索引布局与 V19](csrc/attn_indexed.asc)、[普通 Attention 归约重叠](csrc/normal_batch.h) 和 [MoE 双槽通信](csrc/moe_batch.h)。从干净目录执行 `bash csrc/build.sh`，无需另打补丁。通过 [HybridInfer 的 tpot41 多批模式](https://github.com/HiC4Sh1e/HybridInfer/blob/main/docs/BACKENDS.md) 使用。旧符号保留用于配对测试。单请求四核双图请使用 [release/hybridinfer-4op](https://github.com/HiC4Sh1e/tpot41/tree/release/hybridinfer-4op)，两套图、布局和程序目录应隔离。
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo_dark.png">

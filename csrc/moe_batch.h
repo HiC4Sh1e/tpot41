@@ -7,6 +7,7 @@
     __gm__ float* post##I, __gm__ float* comb##I, __gm__ float* pre##I
 #define MOE_BATCH_VALUES(P) {P##0, P##1, P##2, P##3, P##4, P##5, P##6, P##7}
 
+template<unsigned Variant>
 __global__ __mix__(1, 2) __schedmode__(1) void mx_mega_tp8_batch_bf16_kernel(
         __gm__ bfloat16_t* x, __gm__ bfloat16_t* gate, __gm__ float* bias,
         __gm__ bfloat16_t* shup_r, __gm__ bfloat16_t* shdown_r,
@@ -105,7 +106,7 @@ __global__ __mix__(1, 2) __schedmode__(1) void mx_mega_tp8_batch_bf16_kernel(
                     mega_read_l1_hot(panel + ABytes, sa + ABytes / 32u, ABytes / 32u);
                 }
             }
-            mega_routed_tp8<true, false, true, true>(
+            mega_routed_tp8<true, false, true, true, (Variant != 0u)>(
                 a + j * ABytes, b, sa + j * (ABytes / 32u), sb,
                 da + j * DaBytes, db, dsa + j * (DaBytes / 32u), dsb, table,
                 ids + j * Rows * 8u, coeff + j * Rows * 8u, up, down, Rows, rank,
@@ -122,7 +123,8 @@ __global__ __mix__(1, 2) __schedmode__(1) void mx_mega_tp8_batch_bf16_kernel(
 
 #define MOE_BATCH_PASS(I) (BF)inputs[I][0], (FP)inputs[I][1], (FP)inputs[I][2], \
                           (FP)inputs[I][3], (FP)inputs[I][4]
-extern "C" int mega_tp8_launch_batch_bf16(void** ptr, unsigned batch, unsigned rank,
+template<unsigned Variant>
+static int launch_tiles(void** ptr, unsigned batch, unsigned rank,
                                           float temp, float scale, float eps, float rms,
                                           void** windows, aclrtStream stream) {
     if (!windows || (batch != 2u && batch != 4u && batch != 8u)
@@ -136,7 +138,7 @@ extern "C" int mega_tp8_launch_batch_bf16(void** ptr, unsigned batch, unsigned r
         }
     }
     using BF = bfloat16_t*; using FP = float*; using U8 = uint8_t*; using I32 = int32_t*; using W = uint32_t*;
-    mx_mega_tp8_batch_bf16_kernel<<<Workers, 0, stream>>>(
+    mx_mega_tp8_batch_bf16_kernel<Variant><<<Workers, 0, stream>>>(
         (BF)ptr[0],  (BF)ptr[1],  (FP)ptr[2],  (BF)ptr[3],  (BF)ptr[4],
         (U8)ptr[5],  (U8)ptr[6],  (U8)ptr[7],  (U8)ptr[8],  (U8)ptr[9],
         (U8)ptr[10], (U8)ptr[11], (U8)ptr[12], (U8)ptr[13], (I32)ptr[14],
@@ -151,3 +153,14 @@ extern "C" int mega_tp8_launch_batch_bf16(void** ptr, unsigned batch, unsigned r
     return 0;
 }
 #undef MOE_BATCH_PASS
+
+extern "C" int mega_tp8_launch_batch_bf16(void** ptr, unsigned batch, unsigned rank,
+        float temp, float scale, float eps, float rms, void** windows, aclrtStream stream) {
+    const unsigned variant = batch >> 8;
+    batch &= 255u;
+#define LAUNCH(V) launch_tiles<V>(ptr,batch,rank,temp,scale,eps,rms,windows,stream)
+    if (variant == 1u) return LAUNCH(1u);
+    if (variant == 0u) return LAUNCH(0u);
+    return -1;
+#undef LAUNCH
+}
