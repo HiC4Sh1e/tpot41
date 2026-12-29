@@ -145,12 +145,18 @@ build_one() {
 }
 
 pids=()
-if [[ "${TPOT41_BUILD_CP8:-0}" == 1 ]]; then
+# Default serving needs both release libraries. Explicit 1 also builds
+# instrumentation for the offline replay tools. 0 skips that family.
+if [[ "${TPOT41_BUILD_CP8:-1}" == 1 ]]; then
     build_one fused_target_40l_cp8 -DTPOT41_CANDIDATE_KEYS=1 -DTPOT41_HISTORY_CP8=1 "${MTE_FLAGS[@]}" "$DIR/fused_target_40l.asc" "${ACL_LIBS[@]}" & pids+=($!)
+fi
+if [[ "${TPOT41_BUILD_CP8:-0}" == 1 ]]; then
     build_one fused_target_40l_cp8_probe -DTPOT41_CANDIDATE_KEYS=1 -DTPOT41_HISTORY_CP8=1 -DTPOT41_CANDIDATE_CLOCK=1 "${MTE_FLAGS[@]}" "$DIR/fused_target_40l.asc" "${ACL_LIBS[@]}" & pids+=($!)
 fi
-if [[ "${TPOT41_BUILD_KEYS:-0}" == 1 ]]; then
+if [[ "${TPOT41_BUILD_KEYS:-1}" == 1 ]]; then
     build_one fused_target_40l_keys -DTPOT41_CANDIDATE_KEYS=1 "${MTE_FLAGS[@]}" "$DIR/fused_target_40l.asc" "${ACL_LIBS[@]}" & pids+=($!)
+fi
+if [[ "${TPOT41_BUILD_KEYS:-0}" == 1 ]]; then
     build_one fused_target_40l_probe -DTPOT41_CANDIDATE_KEYS=1 -DTPOT41_CANDIDATE_CLOCK=1 "${MTE_FLAGS[@]}" "$DIR/fused_target_40l.asc" "${ACL_LIBS[@]}" & pids+=($!)
     build_one fused_target_40l_rows -DTPOT41_FUSED_ROWS=1 "${MTE_FLAGS[@]}" "$DIR/fused_target_40l.asc" "${ACL_LIBS[@]}" & pids+=($!)
 fi

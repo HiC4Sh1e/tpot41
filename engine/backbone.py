@@ -760,7 +760,14 @@ class TPOTEngine:
     """Single-stream 8-card PD-integrated DeepSeek-V4.1 engine with permanent 94-kernel NPUGraph."""
 
     @torch.inference_mode()
-    def __init__(self, model_dir: str | Path, *, max_seq_len: int = 524288):
+    def __init__(self, model_dir: str | Path, *, max_seq_len: int = 526848):
+        from .index_options import IndexOptions, four_kernel_defaults
+
+        with four_kernel_defaults(os.environ) as compatible:
+            options = IndexOptions.read(os.environ, serving_capacity=max_seq_len if compatible else None)
+            self._initialize(model_dir, max_seq_len, options)
+
+    def _initialize(self, model_dir, max_seq_len, index_options):
         self.rank = dist.get_rank()
         self.world = dist.get_world_size()
         if self.world != WORLD:
@@ -779,11 +786,15 @@ class TPOTEngine:
         root = Path(model_dir)
         self.tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
         self.eos_id = self.tokenizer.token_to_id("<｜end▁of▁sentence｜>")
-        from .index_options import IndexOptions
-        index_options = IndexOptions.read(os.environ)
+        self.index_options = index_options
+        if self.rank == 0:
+            print(f"[TPOT41] {index_options}", flush=True)
         # All ranks must agree before any one of them can enter a peer wait.
-        signature = index_options.signature() + [int(os.environ.get("TPOT41_FUSE_TARGET_ROWS","0")),
-                                                 int(max_seq_len)]
+        from .index_options import FOUR
+        signature = index_options.signature() + [
+            int(os.environ.get("TPOT41_FUSE_TARGET_ROWS", "0")), int(max_seq_len),
+            *(int(os.environ.get(key, "-1")) for key in FOUR),
+        ]
         stamp = torch.tensor(signature, dtype=torch.int32, device=self.device)
         stamps = [torch.empty_like(stamp) for _ in range(WORLD)]
         dist.all_gather(stamps, stamp)

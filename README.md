@@ -5,7 +5,7 @@
   </picture>
 </p>
 
-[四层 Gather 与八路历史分片实验](bench/INDEX-KEYS.md)用于四核双图、B1、T6 的长序列解码。分片默认关闭，提供独立的诊断和性能构建。
+本分支 `release/hybridinfer-4op` 基于 [241bc55](https://github.com/HiC4Sh1e/tpot41/tree/241bc55346e30d94a2f7b1467bee33129d0c062d)，配套 [HybridInfer](https://github.com/HiC4Sh1e/HybridInfer/blob/main/docs/BACKENDS.md)。B1、T6、TP8、纯 bisheng 默认使用四核双图。含 1024 个系统位置的解码游标达到 132096 后开启[四层 Gather](csrc/candidate_keys.h)，达到 263168 后再开启[八路历史分片](csrc/index_cp8.h)。[配置、编译和回退](bench/INDEX-KEYS.md)。多批页池需独立使用 [release/hybridinfer-batch](https://github.com/HiC4Sh1e/tpot41/tree/release/hybridinfer-batch)，不能混载算子。
 
 **面向单机八卡昇腾 Ascend 950DT（`dav-3510`）的 DeepSeek-V4.1 单流投机推理引擎 —— 单步 3 层 `DSpark` 草稿 + 40 层主干验证极限融合为 `4` 个原生大核（`0` 独立 HCCL 算子），支持 `bisheng` 与内置 `3rdparty/acc-a5` 双编译后端。**
 
@@ -57,7 +57,7 @@ nc 127.0.0.1 18888
 | `-m`, `--model` | *（必填）* | DeepSeek-V4.1 safetensors 权重目录 |
 | `--host` | `0.0.0.0` | 监听绑定地址 |
 | `--max-tokens` | `1024` | 单轮默认最大生成 token 数 |
-| `--max-seq-len` | `524288` | 启动预留 KV Cache 窗口（`512K`） |
+| `--max-seq-len` | `526848` | 含系统前缀、512K 用户输入、1024 输出和保护余量 |
 | `TPOT41_BACKEND` | `bisheng` | 编译后端：`bisheng` 或 `acc-a5` |
 | `TPOT41_ACC_A5_OPS` | *（空）* | 可选逗号分隔算子名，按算子指定加载 `acc-a5` |
 

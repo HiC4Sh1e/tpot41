@@ -109,7 +109,13 @@ def _discover_runtime_env() -> dict[str, str]:
 
 
 def _ensure_built(env: dict[str, str]) -> None:
-    if all((BUILD_DIR / name).is_file() for name in REQUIRED_SOS):
+    required = list(REQUIRED_SOS)
+    if env.get("TPOT41_BACKEND", "bisheng") == "bisheng":
+        required.extend(("libfused_target_40l.so", "libfused_draft_layer.so"))
+        for flag, name in (("KEYS", "keys"), ("CP8", "cp8")):
+            if env.get("TPOT41_BUILD_" + flag, "1") == "1":
+                required.append(f"libfused_target_40l_{name}.so")
+    if all((BUILD_DIR / name).is_file() for name in required):
         return
     print("[TPOT41] Building native Ascend C operators (csrc/build.sh) ...", flush=True)
     subprocess.run(["/bin/bash", str(ROOT / "csrc" / "build.sh")], cwd=str(ROOT), env=env, check=True)
@@ -122,7 +128,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("-m", "--model", "--checkpoint", dest="model", type=str, default=None, help="Model weight directory")
     p.add_argument("--host", type=str, default="0.0.0.0", help="Bind address (default: 0.0.0.0)")
     p.add_argument("--max-tokens", type=int, default=1024, help="Default max generated tokens per turn")
-    p.add_argument("--max-seq-len", type=int, default=524288, help="Pre-reserved KV cache context window (default: 512K)")
+    p.add_argument("--max-seq-len", type=int, default=526848, help="KV capacity including the system prefix and decode headroom (default: 526848)")
     p.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
 
