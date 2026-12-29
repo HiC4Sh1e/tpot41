@@ -15,6 +15,7 @@ python3 -B -m unittest discover -s bench -p 'test_*.py'
 
 | 开关 | 默认值 | 作用 |
 |---|---|---|
+| TPOT41_DRAFT_REQUEST_RESET | auto | 仅四核 JE/MX4Direct 旧库开启逐请求快照，修复库跳过。1 强制快照，0 强制关闭 |
 | TPOT41_INDEX_KEYS | off | off 为本地，l24 只改 L24，shared 复用到 L28、L32、L36 |
 | TPOT41_INDEX_MIN_POS | 65536 | 按每次验证开始时的物理游标判断，包含 1024 系统前缀。仅控制 l24 与 shared |
 | TPOT41_FUSE_TARGET_ROWS | 0 | 设为 1 使用二版行分摊，与以上两个候选模式互斥。物理位置至少 66560 时，在 L2、8、14、24、28、32、36 启用 |
@@ -31,6 +32,15 @@ export TPOT41_INDEX_PREFILL=0
 ```
 
 主干实验要求启用 TPOT41_FUSE_TARGET_40L。对照测试另通过 HybridInfer 的 ds41_four_keys.py 在同一进程捕获多套图并显式切换。运行该脚本前将上述实验开关恢复为默认。诊断库只能由显式 candidate_clock 参数选择，不应用于请求性能测试。
+
+## 首次请求和跨请求精度
+
+四核原版在关闭 Gather 的情况下也可能受前一条请求影响。不同前序下同一中文问题的生成结果会变，重复序列即便输出相同，也可能出现不同的投机拒绝轮次。开启或关闭索引键共享与 `TPOT41_DRAFT_REQUEST_RESET` 相互独立，设置后按同一环境重建全部 rank 的引擎。
+
+- 修复版在 `fused_draft_layer.asc` 中为路由发布保留独立核内事件 0/16。两个 AIV 子核等待逻辑事件 0。Gate 结果就绪后才读取专家、执行 W13 激活和 W2 归约。权重、KV 布局和 Gather 阈值均未改变。修改源码后按原构建选项重编 `libfused_draft_layer.so`，重启所有 rank 并重建双图。
+- `auto` 在预热前查询本次装载的库。导出函数 `ag_je_draft_scratch_version()` 返回 1 时不再预存和恢复 FFN。旧库或未知版本保留原保护，在捕图后克隆 3×21 个暂存张量，每卡占用 7,321,632 字节，在首 token 之后原址恢复一次。两条路径都照常设置锚点、游标和尾行。
+- 跨请求自比必须包含前序变化、短解码、独立进程和逐轮接受轨迹。修复草稿计算后，旧库与新库之间可能出现接受轨迹和自然语言输出变更。若必须回放原有序列，用同版本旧库和 `TPOT41_DRAFT_REQUEST_RESET=1`，在新库上强制快照无法模拟旧内核的读写顺序。
+- HybridInfer 的 `benchmarks/ds41_cold_replay.py` 提供 `--kernel-probe`、`--kernel-pair` 和 `--kernel-audit`。正式验证分别启动 `confirm` 与 `matrix` 两个进程，前者启用 `--verify-state` 并覆盖全部六档。详见该工程的 `benchmarks/DS41-COLD-REPLAY.md`。
 
 ## 正确性与资源
 

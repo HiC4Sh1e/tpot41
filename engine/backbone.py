@@ -718,6 +718,44 @@ def _build_base_prefix_ids(tokenizer: Tokenizer, target_len: int = BASE_POS) -> 
     return ids
 
 
+# Request-local scratch of the three fused DSpark MoE stages. A previous
+# request must not select a different first draft for the same prompt.
+_DRAFT_REQUEST_FIELDS = ("x", "a", "sa", "da", "dsa", "ids", "coeff", "up", "down", "logits",
+                         "xq", "shared_up", "mid", "shared", "out", "res", "raw", "tmp",
+                         "next_pre", "next_post", "next_comb")
+
+
+def _draft_request_policy(layer, reset: str) -> str:
+    """Resolve once before warmup. Keep snapshot protection with an older DSO."""
+    if reset not in ("auto", "0", "1"):
+        raise ValueError("TPOT41_DRAFT_REQUEST_RESET must be auto, 0 or 1")
+    if reset != "auto":
+        return reset
+    capability = getattr(getattr(layer, "lib", None), "ag_je_draft_scratch_version", None)
+    return "0" if capability is not None and capability() == 1 else "1"
+
+
+def _init_draft_request(draft_moe, fused: bool, reset: str) -> bool:
+    """Initialize only the fused draft's transient state before its first eager step."""
+    if reset not in ("0", "1"):
+        raise ValueError("TPOT41_DRAFT_REQUEST_RESET must be 0 or 1")
+    if reset == "0" or not fused or not draft_moe.use_mx4_direct:
+        return False
+    for v, _, _ in draft_moe.stages:
+        for name in _DRAFT_REQUEST_FIELDS:
+            # Match the MX4Direct allocator's padding, including E8M0 scale 1.
+            v[name].fill_(127 if name in ("sa", "dsa") else 0)
+    return True
+
+
+def _draft_request_snapshot(draft_moe):
+    """Keep the post-capture state of a newly initialized engine on device."""
+    return tuple(
+        tuple(v[name].clone() for name in _DRAFT_REQUEST_FIELDS)
+        for v, _, _ in draft_moe.stages
+    )
+
+
 class TPOTEngine:
     """Single-stream 8-card PD-integrated DeepSeek-V4.1 engine with permanent 94-kernel NPUGraph."""
 
@@ -930,6 +968,12 @@ class TPOTEngine:
                     self.model.shared["keys"] = a.keys[:1, :w]
 
     def _seed_graph_state(self, pos: int, anchor: torch.Tensor) -> None:
+        # Run once per admission, before the first replay on the same stream.
+        # Keep graph-bound addresses intact. Do not reset between speculative steps.
+        if self._draft_request_seed:
+            for (v, _, _), seed in zip(self.draft_moe.stages, self._draft_request_seed, strict=True):
+                for name, src in zip(_DRAFT_REQUEST_FIELDS, seed, strict=True):
+                    v[name].copy_(src)
         self.g_token.copy_(anchor)
         self.g_cursor.fill_(pos)
         if pos & 1:
@@ -1163,6 +1207,13 @@ class TPOTEngine:
             )
 
     def _init_spec_graph(self) -> None:
+        # Old kernels need a post-capture image. Synchronized JE owns its scratch.
+        self._draft_request_seed = ()
+        reset_draft = _init_draft_request(
+            self.draft_moe,
+            self._fuse_je_draft_chain,
+            _draft_request_policy(self.fused_draft_layer, os.environ.get("TPOT41_DRAFT_REQUEST_RESET", "auto")),
+        )
         dev = self.device
         self.g_draft_ids = torch.full(
             (1, 5), int(self.draft.c.dspark_noise_token_id), dtype=torch.int64, device=dev
@@ -1228,6 +1279,8 @@ class TPOTEngine:
             reset_after_trial()
         self.npu_graph = self.npu_graphs[0]
         self.reducer.check()
+        if reset_draft:
+            self._draft_request_seed = _draft_request_snapshot(self.draft_moe)
 
     def encode_turn(self, user_text: str, *, thinking: bool = False) -> list[int]:
         suffix = "<think>" if thinking else "</think>"
