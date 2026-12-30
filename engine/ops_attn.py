@@ -28,22 +28,24 @@ def quantize_e4m3_e8m0(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 @torch.no_grad()
-def pack_codes_scales_nz(raw: torch.Tensor, scales: torch.Tensor, tn: int) -> tuple[torch.Tensor, torch.Tensor]:
+def pack_codes_scales_nz(
+    raw: torch.Tensor, scales: torch.Tensor, tn: int, tk: int = 256
+) -> tuple[torch.Tensor, torch.Tensor]:
     n, k = raw.shape
-    nt, kt, n16 = n // tn, k // 256, tn // 16
-    b = raw.reshape(nt, n16, 16, kt, 8, 32).permute(0, 3, 4, 1, 2, 5).contiguous()
-    sb = scales.reshape(nt, n16, 16, kt, 4, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
+    nt, kt, n16 = n // tn, k // tk, tn // 16
+    b = raw.reshape(nt, n16, 16, kt, tk // 32, 32).permute(0, 3, 4, 1, 2, 5).contiguous()
+    sb = scales.reshape(nt, n16, 16, kt, tk // 64, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
     return b, sb
 
 
 @torch.no_grad()
-def pack_mx8_weight(w: torch.Tensor, tn: int) -> tuple[torch.Tensor, torch.Tensor]:
+def pack_mx8_weight(w: torch.Tensor, tn: int, tk: int = 256) -> tuple[torch.Tensor, torch.Tensor]:
     if w.ndim == 3 and w.size(0) == 1:
         w = w[0]
     dev = w.device
     src = w.cpu() if dev.type == "npu" else w
     raw, scales = quantize_e4m3_e8m0(src)
-    b, sb = pack_codes_scales_nz(raw, scales, tn)
+    b, sb = pack_codes_scales_nz(raw, scales, tn, tk=tk)
     return b.to(dev), sb.to(dev)
 
 
@@ -96,14 +98,14 @@ class NormalAttn:
             if a.rank_indices:
                 continue
             wo_a = a.wo[0] if a.wo.ndim == 3 else a.wo
-            b_in, sb_in = pack_mx8_weight(a.qkv, 64)
+            b_in, sb_in = pack_mx8_weight(a.qkv, 64, tk=512)
             b_q, sb_q = pack_mx8_weight(a.w["wq_b.weight"], 128)
             b_a, sb_a = pack_mx8_weight(wo_a, 32)
             b_b, sb_b = pack_mx8_weight(a.w["wo_b.weight"], 80)
             a.raw_mx.clear()
             a._mx8 = dict(
                 b_in=b_in.view(28, 20, 64 * 256),
-                sb_in=sb_in.view(28, 20, (64 * 256) // 32),
+                sb_in=sb_in.view(28, 10, (64 * 512) // 32),
                 b_q=b_q.view(32, 5, 128 * 256),
                 sb_q=sb_q.view(32, 5, (128 * 256) // 32),
                 b_a=b_a.view(32, 16, 32 * 256),
@@ -284,6 +286,7 @@ class IndexedAttn:
     def __init__(self, layers: list, reducer: DirectReduce, so_path: str | Path | None = None):
         path = get_lib_path("libattn_indexed.so", so_path)
         self.lib = ctypes.CDLL(str(path))
+        self.kv_fp8 = bool(reducer.build_config.get("kv_fp8", 0))
         p, u, f = ctypes.c_void_p, ctypes.c_uint32, ctypes.c_float
 
         self.fn_hc_comm = self.lib.run_indexed_hc_cursor_mx8_comm
@@ -345,6 +348,16 @@ class IndexedAttn:
                 b_qkv=b_qkv, sb_qkv=sb_qkv, b_jq=b_jq, sb_jq=sb_jq,
                 b_wa=b_wa, sb_wa=sb_wa, b_wb=b_wb, sb_wb=sb_wb, comp_mx8=comp_mx8,
             )
+            if self.kv_fp8:
+                picked_backing = torch.empty((6 * 512 * 512 + 6 * 512 * 4,), device=dev, dtype=torch.uint8)
+                picked_t = picked_backing[: 6 * 512 * 512].view(1, 6, 512, 512)
+                kv_ring_backing = torch.empty((6 * 128 * 512 + 6 * 128 * 4,), device=dev, dtype=torch.uint8)
+                kv_ring_t = kv_ring_backing[: 6 * 128 * 512].view(6, 128, 512)
+            else:
+                picked_backing = None
+                picked_t = torch.empty((1, 6, 512, 512), device=dev, dtype=torch.bfloat16)
+                kv_ring_backing = None
+                kv_ring_t = torch.empty((6, 128, 512), device=dev, dtype=torch.bfloat16)
             a._state = dict(
                 pad=pad,
                 full_pad=full_pad,
@@ -364,12 +377,14 @@ class IndexedAttn:
                 hist_gm=shared_hist_gm,
                 meta_gm=shared_meta_gm,
                 picks=torch.empty((1, 6, 512), device=dev, dtype=torch.int32),
-                picked=torch.empty((1, 6, 512, 512), device=dev, dtype=torch.bfloat16),
-                kv_ring=torch.empty((6, 128, 512), device=dev, dtype=torch.bfloat16),
+                picked_backing=picked_backing,
+                picked=picked_t,
+                kv_ring_backing=kv_ring_backing,
+                kv_ring=kv_ring_t,
                 p_buf=torch.empty((30, 16, 128), device=dev, dtype=torch.float32),
                 p_bf16=torch.zeros((30, 16, 128), device=dev, dtype=torch.bfloat16),
                 part_acc=torch.empty((30, 16, 512), device=dev, dtype=torch.float32),
-                part_ml=torch.empty((30, 16), device=dev, dtype=torch.float32),
+                part_ml=torch.empty((30, 32), device=dev, dtype=torch.float32),
                 down_f32_16=torch.empty((16, 1024), device=dev, dtype=torch.float32),
                 out_f32_16=torch.empty((16, D), device=dev, dtype=torch.float32),
                 allowed=shared_allowed,
@@ -404,6 +419,7 @@ class IndexedAttn:
         capacity = c.max_seq_len // attn.r
         bank = attn.kv if source else shared["latent"].as_strided((1, capacity, 512), shared["latent"].stride())
         keys = attn.keys if source else shared["keys"].as_strided((1, capacity, 128), shared["keys"].stride())
+        keys_mx4 = attn.keys_mx4 if source else shared["keys_mx4"]
         tail = graph_tail if source == 2 else None
         if not source:
             allowed = shared["_spec_allowed"]
@@ -411,13 +427,15 @@ class IndexedAttn:
             allowed = st["allowed"] if source == 1 else None
 
         pad = st["pad"]
+        if source and attn.keys_mx4_stride != pad:
+            raise RuntimeError(f"keys_mx4_stride mismatch: {attn.keys_mx4_stride} != {pad}")
         scalars = (
             int(pos),
             int(source),
             int(source == 2 and (pos & 1)),
             float(c.norm_eps),
             int(pad),
-            int(keys.size(1) // 64),
+            int(capacity // 64),
         )
         tensors = (
             x_1x6,
@@ -430,7 +448,7 @@ class IndexedAttn:
             w["compressor.norm.weight"] if source else None,
             w["indexer.wk.weight"] if source else None,
             w["indexer.k_norm.weight"] if source else None,
-            attn.table, bank, keys, attn.ring, w["attn_sink"],
+            attn.table, bank, keys_mx4, attn.ring, w["attn_sink"],
             mxw["b_wa"], mxw["sb_wa"], mxw["b_wb"], mxw["sb_wb"],
             allowed,
             st["picks"], st["picked"], st["out_f32_16"], st["mx_ws"],
@@ -442,14 +460,15 @@ class IndexedAttn:
             cursor,
         )
         ptrs = tuple(None if t is None else t.data_ptr() for t in tensors)
-        return source, bank, keys, allowed, ptrs, scalars
+        return source, bank, keys, keys_mx4, allowed, ptrs, scalars
 
-    def _finish_shared(self, attn, source: int, pos: int, bank: torch.Tensor, keys: torch.Tensor, allowed):
+    def _finish_shared(self, attn, source: int, pos: int, bank: torch.Tensor, keys: torch.Tensor, keys_mx4: torch.Tensor, allowed):
         st = attn._state
         width = (pos + 6) // attn.r
         if source:
             attn.shared["latent"] = bank[:1, :width]
             attn.shared["keys"] = keys[:1, :width]
+            attn.shared["keys_mx4"] = keys_mx4
         if source == 1:
             attn.shared["_spec_allowed"] = allowed
         attn.shared["picks"] = st["picks"]
@@ -484,7 +503,7 @@ class IndexedAttn:
             next_comb = _pick_non_aliasing(st["hc_comb"], comb_in)
             x_is_fp32 = 1 if x_in.dtype == torch.float32 else 0
 
-        source, bank, keys, allowed, attn_ptrs, scalars = self._build_args(attn, y_1x6, pos, cursor, graph_tail)
+        source, bank, keys, keys_mx4, allowed, attn_ptrs, scalars = self._build_args(attn, y_1x6, pos, cursor, graph_tail)
         hc_tensors = (
             h_c, pre_c, hc.fn,
             x_in, post_in, comb_in,
@@ -497,7 +516,7 @@ class IndexedAttn:
         rc = self.fn_hc_comm(*hc_ptrs, *attn_ptrs, *scalars, *hc_scalars, self.rank, *self.win_tuple, self.stream)
         if rc != 0:
             raise RuntimeError(f"IndexedAttn.run_fused_hc failed ({rc})")
-        self._finish_shared(attn, source, pos, bank, keys, allowed)
+        self._finish_shared(attn, source, pos, bank, keys, keys_mx4, allowed)
         return res_out, y_1x6, st["out_f32_16"][:6].unsqueeze(0), next_pre, next_post, next_comb
 
     def run_fused_hc_engram(
@@ -524,7 +543,7 @@ class IndexedAttn:
         next_comb = _pick_non_aliasing(st["hc_comb"], comb_in)
         x_is_fp32 = 1 if x_in.dtype == torch.float32 else 0
 
-        source, bank, keys, allowed, attn_ptrs, scalars = self._build_args(attn, y_1x6, pos, cursor, graph_tail)
+        source, bank, keys, keys_mx4, allowed, attn_ptrs, scalars = self._build_args(attn, y_1x6, pos, cursor, graph_tail)
         hc_tensors = (
             h_c, pre_c, hc.fn,
             x_in, post_in, comb_in,
@@ -538,7 +557,7 @@ class IndexedAttn:
         rc = self.fn_hc_engram_comm(*hc_ptrs, *attn_ptrs, *scalars, *hc_scalars, self.rank, *self.win_tuple, self.stream)
         if rc != 0:
             raise RuntimeError(f"IndexedAttn.run_fused_hc_engram failed ({rc})")
-        self._finish_shared(attn, source, pos, bank, keys, allowed)
+        self._finish_shared(attn, source, pos, bank, keys, keys_mx4, allowed)
         return res_out, y_1x6, st["out_f32_16"][:6].unsqueeze(0), next_pre, next_post, next_comb
 
 

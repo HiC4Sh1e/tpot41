@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import torch
+import torch.distributed as dist
 
 from .backend import get_lib_path
 from .comm import DirectReduce, WORLD
@@ -52,6 +54,63 @@ def pack_head_bf16_nz(weight: torch.Tensor, tn: int = 32) -> torch.Tensor:
     w = weight.to(torch.bfloat16).contiguous()
     nt, n16, k16 = n // tn, tn // 16, k // 16
     return w.reshape(nt, n16, 16, k16, 16).permute(0, 3, 1, 2, 4).contiguous()
+
+
+@torch.no_grad()
+def pack_head_mx8(weight: torch.Tensor, tn: int = 32) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack [N, K] LM head into Draft-only contiguous MXFP8 [nt, sb_bytes + b_bytes]."""
+    dev = weight.device
+    n, k = weight.shape
+    n_pad = ((n + tn - 1) // tn) * tn
+    w_pad = weight.cpu().float().contiguous()
+    if n_pad != n:
+        w_pad = torch.cat([w_pad, torch.zeros((n_pad - n, k), dtype=torch.float32)], dim=0)
+    raw, scales = quantize_e4m3_e8m0(w_pad)
+    nt, kt, n16 = n_pad // tn, k // 256, tn // 16
+    b_mx = raw.reshape(nt, n16, 16, kt, 8, 32).permute(0, 3, 4, 1, 2, 5).contiguous().view(nt, kt * tn * 256)
+    sb_mx = scales.reshape(nt, n16, 16, kt, 4, 2).permute(0, 3, 1, 4, 2, 5).contiguous().view(nt, kt * (tn * 256) // 32)
+    packed = torch.cat([sb_mx, b_mx], dim=1).to(dev).contiguous()
+    return packed, packed[:, : sb_mx.size(1)]
+
+
+@torch.no_grad()
+def quantize_e2m1_e8m0(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    y = x.float().contiguous().unflatten(-1, (-1, 32))
+    mag = y.abs()
+    peak = mag.amax(-1, keepdim=True).clamp_min_(1.0e-10)
+    p_div6 = (peak * 0.1666666567325592).view(torch.int32)
+    exps = ((p_div6 + 0x7FFFFF) >> 23).clamp(1, 254)
+    inv_s = ((254 - exps) << 23).view(torch.float32)
+    u = mag * inv_s
+    c = torch.zeros_like(u, dtype=torch.uint8)
+    for thresh, val in ((0.25, 1), (0.75, 2), (1.25, 3), (1.75, 4), (2.50, 5), (3.50, 6), (5.00, 7)):
+        c = torch.where(u >= thresh, torch.tensor(val, dtype=torch.uint8), c)
+    sgn = ((y.view(torch.int32) >> 28) & 8).to(torch.uint8)
+    nib = (c | sgn).reshape(x.shape[0], x.shape[1] // 2, 2)
+    packed = (nib[..., 0] | (nib[..., 1] << 4)).contiguous()
+    return packed, exps.squeeze(-1).to(torch.uint8).contiguous()
+
+
+@torch.no_grad()
+def pack_head_mx4(weight: torch.Tensor, tn: int = 32, tk: int = 512) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack [N, K] LM head into Draft-only contiguous K1-MXFP4 [nt, sb_bytes + b_bytes]."""
+    dev = weight.device
+    n, k = weight.shape
+    n_pad = ((n + tn - 1) // tn) * tn
+    w_pad = weight.cpu().float().contiguous()
+    if n_pad != n:
+        w_pad = torch.cat([w_pad, torch.zeros((n_pad - n, k), dtype=torch.float32)], dim=0)
+    raw, scales = quantize_e2m1_e8m0(w_pad)
+    nt, steps, kblks, n16 = n_pad // tn, k // tk, tk // 64, tn // 16
+    b_mx = raw.reshape(nt, tn, steps, kblks, 32).permute(0, 2, 3, 1, 4).contiguous().view(nt, steps * tn * tk // 2)
+    sb_mx = (
+        scales.reshape(nt, n16, 16, steps, kblks, 2)
+        .permute(0, 3, 1, 4, 2, 5)
+        .contiguous()
+        .view(nt, steps * (tn * tk) // 32)
+    )
+    packed = torch.cat([sb_mx, b_mx], dim=1).to(dev).contiguous()
+    return packed, packed[:, : sb_mx.size(1)]
 
 
 class InputEngram:
@@ -156,6 +215,9 @@ class SpecOps:
         self.vocab_lib.ag_vocab_head_top1.restype = i32
         self.vocab_lib.ag_vocab_head_top1_nz32.argtypes = [_PTR, _PTR, _PTR, _PTR, u32, u32, u32, u32, _PTR]
         self.vocab_lib.ag_vocab_head_top1_nz32.restype = i32
+        if hasattr(self.vocab_lib, "ag_vocab_head_top1_mx8"):
+            self.vocab_lib.ag_vocab_head_top1_mx8.argtypes = [_PTR, _PTR, _PTR, _PTR, u32, u32, u32, u32, _PTR]
+            self.vocab_lib.ag_vocab_head_top1_mx8.restype = i32
         self.vocab_lib.ag_vocab_pick.argtypes = [_PTR, _PTR, u32, _PTR]
         self.vocab_lib.ag_vocab_pick.restype = i32
         self.top1_ws = torch.zeros(int(self.vocab_lib.ag_vocab_top1_ws_bytes()), dtype=torch.uint8, device=dev)
@@ -165,14 +227,28 @@ class SpecOps:
         self.spec_lib.run_ag_seed_dynamic_mx8_tp8.argtypes = [_PTR] * 20 + [u32, f32, u32, u32, u32, u32, win_p, _PTR]
         self.spec_lib.run_ag_seed_dynamic_mx8_tp8.restype = i32
 
-        # 3. libepilogue.so (draft_tail_mte + verifier_epilogue_mte)
+        # 3. libepilogue.so (draft_tail_mte{,_mx8,_mx4} + verifier_epilogue_mte)
         self.epi_lib = ctypes.CDLL(str(get_lib_path("libepilogue.so")))
         self.epi_lib.ag_epilogue_ws_bytes.argtypes = []
         self.epi_lib.ag_epilogue_ws_bytes.restype = u32
-        self.epi_lib.run_ag_draft_tail_mte.argtypes = (
+        _draft_tail_argtypes = (
             [_PTR] * 16 + [u32, u32, u32, u32, f32, u32, u32, u32] + [u32, win_p, _PTR]
         )
-        self.epi_lib.run_ag_draft_tail_mte.restype = i32
+        for _fn_name in ("run_ag_draft_tail_mte", "run_ag_draft_tail_mte_mx8", "run_ag_draft_tail_mte_mx4"):
+            _fn = getattr(self.epi_lib, _fn_name)
+            _fn.argtypes = _draft_tail_argtypes
+            _fn.restype = i32
+        _draft_tail_topk_argtypes = (
+            [_PTR] * 16 + [u32, u32, u32, u32, f32, u32, u32, u32, u32] + [u32, win_p, _PTR]
+        )
+        for _fn_name in (
+            "run_ag_draft_tail_mte_topk",
+            "run_ag_draft_tail_mte_topk_mx8",
+            "run_ag_draft_tail_mte_topk_mx4",
+        ):
+            _fn = getattr(self.epi_lib, _fn_name)
+            _fn.argtypes = _draft_tail_topk_argtypes
+            _fn.restype = i32
         self.epi_lib.run_ag_verifier_epilogue_mte.argtypes = (
             [_PTR] * 34 + [u32, u32, u32, f32, u32, u32, u32, u32, u32, u32] + [u32, win_p, _PTR]
         )
@@ -181,16 +257,71 @@ class SpecOps:
         self.prev_cursor = torch.zeros((1,), dtype=torch.int32, device=dev)
         self._fused_pairs_lib = None
 
-        # Pack Exact Full-Vocab NZ BF16 head + BF16 Markov head + MXFP8 DSpark seed weights
+        # Auto-align Target Full-Vocab LM Head precision with compiled V41_LM_HEAD_PREC (0=BF16, 1=MXFP8).
+        self.lm_head_prec = int(getattr(reducer, "build_config", {}).get("lm_head_prec", 0))
+        draft_head_mode = os.environ.get("TPOT41_DRAFT_HEAD_MODE", "mx8").strip().lower()
+        if draft_head_mode not in ("mx4", "mx8", "bf16"):
+            raise ValueError(f"Unsupported TPOT41_DRAFT_HEAD_MODE={draft_head_mode!r}; expected 'mx4', 'mx8', or 'bf16'")
+        self.draft_head_mode = draft_head_mode
         self.n_vocab = int(model.head.size(0))
-        self.head_bf16_nz = pack_head_bf16_nz(model.head, tn=32)
-        self.head_b_mx = self.head_bf16_nz
-        self.head_sb_mx = self.head_bf16_nz
-        # Replace raw ND model.head with NZ view so prefill vocab_top1 uses NZ32 & ~44 MB+ HBM is freed!
-        model.head = self.head_bf16_nz.view(self.n_vocab, D)
+        self.head_bf16_nz: torch.Tensor | None = None
+        self.w_lm_mx8: torch.Tensor | None = None
+        self.ws_lm_mx8: torch.Tensor | None = None
+
+        if self.lm_head_prec == 1:
+            # Online-quantize Target LM Head into 85.3 MB/card MXFP8 NZ (zero extra disk weight files!).
+            self.w_lm_mx8, self.ws_lm_mx8 = pack_head_mx8(model.head, tn=32)
+            self.head_b_mx, self.head_sb_mx = self.w_lm_mx8, self.ws_lm_mx8
+            if draft_head_mode == "mx8":
+                # Share the exact same 85.3 MB MXFP8 weight buffer between Target & Draft!
+                self.draft_head_b, self.draft_head_sb = self.w_lm_mx8, self.ws_lm_mx8
+            elif draft_head_mode == "mx4":
+                self.draft_head_b, self.draft_head_sb = pack_head_mx4(model.head, tn=32, tk=512)
+            else:
+                self.head_bf16_nz = pack_head_bf16_nz(model.head, tn=32)
+                self.draft_head_b, self.draft_head_sb = self.head_bf16_nz, self.head_bf16_nz
+            # Free 165.5 MB/card BF16 head weight & route prefill vocab_top1 to ag_vocab_head_top1_mx8!
+            model.head = self.w_lm_mx8.view(self.n_vocab, -1)
+        else:
+            self.head_bf16_nz = pack_head_bf16_nz(model.head, tn=32)
+            self.head_b_mx = self.head_bf16_nz
+            self.head_sb_mx = self.head_bf16_nz
+            if draft_head_mode == "mx4":
+                self.draft_head_b, self.draft_head_sb = pack_head_mx4(model.head, tn=32, tk=512)
+            elif draft_head_mode == "mx8":
+                self.draft_head_b, self.draft_head_sb = pack_head_mx8(model.head, tn=32)
+            else:
+                self.draft_head_b, self.draft_head_sb = self.head_bf16_nz, self.head_bf16_nz
+            # Replace raw ND model.head with NZ view so prefill vocab_top1 uses NZ32 & ~44 MB+ HBM is freed!
+            model.head = self.head_bf16_nz.view(self.n_vocab, D)
         mh = draft.markov_head
         self.markov_head_bf16 = torch.zeros((16384, 256), dtype=torch.bfloat16, device=dev)
         self.markov_head_bf16[: mh.size(0)].copy_(mh.to(torch.bfloat16))
+
+        markov_topk = int(os.environ.get("TPOT41_DRAFT_MARKOV_TOPK", "0"))
+        if markov_topk not in (0, 64, 128, 256):
+            raise ValueError(f"Unsupported TPOT41_DRAFT_MARKOV_TOPK={markov_topk}; expected 0, 64, 128, or 256")
+        self.draft_markov_topk = markov_topk
+        self.draft_markov_k_per_rank = markov_topk // WORLD if markov_topk > 0 else 0
+        self.markov_head_full_bf16: torch.Tensor | None = None
+        if markov_topk > 0:
+            mh_bf16 = mh.to(torch.bfloat16).contiguous()
+            rows_per_rank, mh_dim = mh_bf16.shape
+            if dist.is_initialized() and dist.get_world_size() == WORLD:
+                full = mh_bf16.new_empty(rows_per_rank * WORLD, mh_dim)
+                # Chunked <=32 MiB/call all_gather so HCCL stays on AIV channels (zero AICPU_TS timeout!)
+                chunk_rows = max(1, (4 * 1024 * 1024) // (mh_dim * 2))
+                buf = mh_bf16.new_empty(WORLD, chunk_rows, mh_dim)
+                for r0 in range(0, rows_per_rank, chunk_rows):
+                    r1 = min(r0 + chunk_rows, rows_per_rank)
+                    n = r1 - r0
+                    dst = buf if n == chunk_rows else mh_bf16.new_empty(WORLD, n, mh_dim)
+                    dist.all_gather_into_tensor(dst, mh_bf16[r0:r1].contiguous())
+                    for rk in range(WORLD):
+                        full[rk * rows_per_rank + r0 : rk * rows_per_rank + r1].copy_(dst[rk])
+                self.markov_head_full_bf16 = full.contiguous()
+            else:
+                self.markov_head_full_bf16 = mh_bf16
 
         wm_local = draft.main_proj[self.rank * 640 : (self.rank + 1) * 640].cpu()
         c_wm_tp8, s_wm_tp8 = quantize_e4m3_e8m0(wm_local)
@@ -212,7 +343,18 @@ class SpecOps:
         b, d = x_f32.shape
         out = x_f32.new_empty((b, 2), dtype=torch.float32)
         stream = int(torch.npu.current_stream(x_f32.device).npu_stream)
-        if self.head_bf16_nz is not None and head_bf16.data_ptr() == self.head_bf16_nz.data_ptr() and d == D:
+        if (
+            self.lm_head_prec == 1
+            and self.w_lm_mx8 is not None
+            and head_bf16.data_ptr() == self.w_lm_mx8.data_ptr()
+            and d == D
+            and hasattr(self.vocab_lib, "ag_vocab_head_top1_mx8")
+        ):
+            rc = self.vocab_lib.ag_vocab_head_top1_mx8(
+                x_f32.data_ptr(), head_bf16.data_ptr(), out.data_ptr(), self.top1_ws.data_ptr(),
+                int(b), int(head_bf16.size(0)), int(d), int(offset), stream,
+            )
+        elif self.head_bf16_nz is not None and head_bf16.data_ptr() == self.head_bf16_nz.data_ptr() and d == D:
             rc = self.vocab_lib.ag_vocab_head_top1_nz32(
                 x_f32.data_ptr(), head_bf16.data_ptr(), out.data_ptr(), self.top1_ws.data_ptr(),
                 int(b), int(head_bf16.size(0)), int(d), int(offset), stream,
@@ -251,20 +393,50 @@ class SpecOps:
         x_is_fp32 = 1 if x.dtype == torch.float32 else 0
         embed_is_fp32 = 1 if draft.markov_embed.dtype == torch.float32 else 0
         stream = int(torch.npu.current_stream(h.device).npu_stream)
-        rc = self.epi_lib.run_ag_draft_tail_mte(
-            h.contiguous().data_ptr(), x.contiguous().data_ptr(),
-            post.contiguous().data_ptr(), comb.contiguous().data_ptr(),
-            pre.contiguous().data_ptr(), draft.norm.contiguous().data_ptr(),
-            self.head_b_mx.data_ptr(), self.head_sb_mx.data_ptr(),
-            anchor_token.contiguous().data_ptr(),
-            draft.markov_embed.contiguous().data_ptr(),
-            self.markov_head_bf16.data_ptr(),
-            proposed_buf.data_ptr(), out_block_buf.data_ptr(), 0, 0,
-            self.epi_ws.data_ptr(),
-            5, 5, 1, x_is_fp32, float(draft.stages[-1].f.rms_eps),
-            n_vocab, int(self.rank * n_vocab), embed_is_fp32,
-            int(self.rank), self.windows, stream,
-        )
+        if self.draft_markov_topk > 0 and self.markov_head_full_bf16 is not None:
+            fn = (
+                self.epi_lib.run_ag_draft_tail_mte_topk_mx4
+                if self.draft_head_mode == "mx4"
+                else (
+                    self.epi_lib.run_ag_draft_tail_mte_topk_mx8
+                    if self.draft_head_mode == "mx8"
+                    else self.epi_lib.run_ag_draft_tail_mte_topk
+                )
+            )
+            rc = fn(
+                h.contiguous().data_ptr(), x.contiguous().data_ptr(),
+                post.contiguous().data_ptr(), comb.contiguous().data_ptr(),
+                pre.contiguous().data_ptr(), draft.norm.contiguous().data_ptr(),
+                self.draft_head_b.data_ptr(), self.draft_head_sb.data_ptr(),
+                anchor_token.contiguous().data_ptr(),
+                draft.markov_embed.contiguous().data_ptr(),
+                self.markov_head_full_bf16.data_ptr(),
+                proposed_buf.data_ptr(), out_block_buf.data_ptr(), 0, 0,
+                self.epi_ws.data_ptr(),
+                5, 5, 1, x_is_fp32, float(draft.stages[-1].f.rms_eps),
+                n_vocab, int(self.rank * n_vocab), embed_is_fp32, int(self.draft_markov_k_per_rank),
+                int(self.rank), self.windows, stream,
+            )
+        else:
+            fn = (
+                self.epi_lib.run_ag_draft_tail_mte_mx4
+                if self.draft_head_mode == "mx4"
+                else (self.epi_lib.run_ag_draft_tail_mte_mx8 if self.draft_head_mode == "mx8" else self.epi_lib.run_ag_draft_tail_mte)
+            )
+            rc = fn(
+                h.contiguous().data_ptr(), x.contiguous().data_ptr(),
+                post.contiguous().data_ptr(), comb.contiguous().data_ptr(),
+                pre.contiguous().data_ptr(), draft.norm.contiguous().data_ptr(),
+                self.draft_head_b.data_ptr(), self.draft_head_sb.data_ptr(),
+                anchor_token.contiguous().data_ptr(),
+                draft.markov_embed.contiguous().data_ptr(),
+                self.markov_head_bf16.data_ptr(),
+                proposed_buf.data_ptr(), out_block_buf.data_ptr(), 0, 0,
+                self.epi_ws.data_ptr(),
+                5, 5, 1, x_is_fp32, float(draft.stages[-1].f.rms_eps),
+                n_vocab, int(self.rank * n_vocab), embed_is_fp32,
+                int(self.rank), self.windows, stream,
+            )
         if rc != 0:
             raise RuntimeError(f"run_ag_draft_tail_mte failed ({rc})")
 
@@ -348,13 +520,34 @@ class SpecOps:
                 + [u32, win_p, _PTR]
             )
             lib.run_ag_fused_verifier_seed_mte.restype = ctypes.c_int
-            lib.run_ag_fused_draft_tail_input_mte.argtypes = (
+            _fused_draft_argtypes = (
                 [_PTR] * 16 + [_PTR] * 17
                 + [u32, u32, u32, u32, f32, u32, u32, u32]
                 + [i32, u32, u32, i32, u32, u32, i32, i32]
                 + [u32, win_p, _PTR]
             )
-            lib.run_ag_fused_draft_tail_input_mte.restype = ctypes.c_int
+            for _fn_name in (
+                "run_ag_fused_draft_tail_input_mte",
+                "run_ag_fused_draft_tail_input_mte_mx8",
+                "run_ag_fused_draft_tail_input_mte_mx4",
+            ):
+                _fn = getattr(lib, _fn_name)
+                _fn.argtypes = _fused_draft_argtypes
+                _fn.restype = ctypes.c_int
+            _fused_draft_topk_argtypes = (
+                [_PTR] * 16 + [_PTR] * 17
+                + [u32, u32, u32, u32, f32, u32, u32, u32, u32]
+                + [i32, u32, u32, i32, u32, u32, i32, i32]
+                + [u32, win_p, _PTR]
+            )
+            for _fn_name in (
+                "run_ag_fused_draft_tail_input_mte_topk",
+                "run_ag_fused_draft_tail_input_mte_topk_mx8",
+                "run_ag_fused_draft_tail_input_mte_topk_mx4",
+            ):
+                _fn = getattr(lib, _fn_name)
+                _fn.argtypes = _fused_draft_topk_argtypes
+                _fn.restype = ctypes.c_int
             self._fused_pairs_lib = lib
         return self._fused_pairs_lib
 
@@ -444,32 +637,78 @@ class SpecOps:
         x_is_fp32 = 1 if x.dtype == torch.float32 else 0
         embed_is_fp32 = 1 if draft.markov_embed.dtype == torch.float32 else 0
         stream = int(torch.npu.current_stream(h.device).npu_stream)
-        rc = lib.run_ag_fused_draft_tail_input_mte(
-            h.contiguous().data_ptr(), x.contiguous().data_ptr(),
-            post.contiguous().data_ptr(), comb.contiguous().data_ptr(),
-            pre.contiguous().data_ptr(), draft.norm.contiguous().data_ptr(),
-            self.head_b_mx.data_ptr(), self.head_sb_mx.data_ptr(),
-            anchor_token.contiguous().data_ptr(),
-            draft.markov_embed.contiguous().data_ptr(),
-            self.markov_head_bf16.data_ptr(),
-            proposed_buf.data_ptr(), out_block_buf.data_ptr(), 0, 0,
-            self.epi_ws.data_ptr(),
-            hs.table.data_ptr(),
-            hs.history.data_ptr(), input_engram.hist_scratch.data_ptr(),
-            hs.limbs.data_ptr(), hs.moduli.data_ptr(), hs.origins.data_ptr(),
-            g0.table.data_ptr(), g0.scales.data_ptr(),
-            g1.table.data_ptr(), g1.scales.data_ptr(),
-            input_engram.shard_embed.data_ptr(),
-            input_engram.b0.data_ptr(), input_engram.b1.data_ptr(),
-            input_engram.out_assembled.data_ptr(), input_engram.h_out.data_ptr(), input_engram.pre_out.data_ptr(),
-            input_engram.ws.data_ptr(),
-            5, 5, 1, x_is_fp32, float(draft.stages[-1].f.rms_eps),
-            n_vocab, int(self.rank * n_vocab), embed_is_fp32,
-            int(g0.start), g0_rows, g0_span,
-            int(g1.start), g1_rows, g1_span,
-            input_engram.vocab_start, int(input_engram.shard_embed.size(0)),
-            int(self.rank), self.windows, stream,
-        )
+        if self.draft_markov_topk > 0 and self.markov_head_full_bf16 is not None:
+            fn = (
+                lib.run_ag_fused_draft_tail_input_mte_topk_mx4
+                if self.draft_head_mode == "mx4"
+                else (
+                    lib.run_ag_fused_draft_tail_input_mte_topk_mx8
+                    if self.draft_head_mode == "mx8"
+                    else lib.run_ag_fused_draft_tail_input_mte_topk
+                )
+            )
+            rc = fn(
+                h.contiguous().data_ptr(), x.contiguous().data_ptr(),
+                post.contiguous().data_ptr(), comb.contiguous().data_ptr(),
+                pre.contiguous().data_ptr(), draft.norm.contiguous().data_ptr(),
+                self.draft_head_b.data_ptr(), self.draft_head_sb.data_ptr(),
+                anchor_token.contiguous().data_ptr(),
+                draft.markov_embed.contiguous().data_ptr(),
+                self.markov_head_full_bf16.data_ptr(),
+                proposed_buf.data_ptr(), out_block_buf.data_ptr(), 0, 0,
+                self.epi_ws.data_ptr(),
+                hs.table.data_ptr(),
+                hs.history.data_ptr(), input_engram.hist_scratch.data_ptr(),
+                hs.limbs.data_ptr(), hs.moduli.data_ptr(), hs.origins.data_ptr(),
+                g0.table.data_ptr(), g0.scales.data_ptr(),
+                g1.table.data_ptr(), g1.scales.data_ptr(),
+                input_engram.shard_embed.data_ptr(),
+                input_engram.b0.data_ptr(), input_engram.b1.data_ptr(),
+                input_engram.out_assembled.data_ptr(), input_engram.h_out.data_ptr(), input_engram.pre_out.data_ptr(),
+                input_engram.ws.data_ptr(),
+                5, 5, 1, x_is_fp32, float(draft.stages[-1].f.rms_eps),
+                n_vocab, int(self.rank * n_vocab), embed_is_fp32, int(self.draft_markov_k_per_rank),
+                int(g0.start), g0_rows, g0_span,
+                int(g1.start), g1_rows, g1_span,
+                input_engram.vocab_start, int(input_engram.shard_embed.size(0)),
+                int(self.rank), self.windows, stream,
+            )
+        else:
+            fn = (
+                lib.run_ag_fused_draft_tail_input_mte_mx4
+                if self.draft_head_mode == "mx4"
+                else (
+                    lib.run_ag_fused_draft_tail_input_mte_mx8
+                    if self.draft_head_mode == "mx8"
+                    else lib.run_ag_fused_draft_tail_input_mte
+                )
+            )
+            rc = fn(
+                h.contiguous().data_ptr(), x.contiguous().data_ptr(),
+                post.contiguous().data_ptr(), comb.contiguous().data_ptr(),
+                pre.contiguous().data_ptr(), draft.norm.contiguous().data_ptr(),
+                self.draft_head_b.data_ptr(), self.draft_head_sb.data_ptr(),
+                anchor_token.contiguous().data_ptr(),
+                draft.markov_embed.contiguous().data_ptr(),
+                self.markov_head_bf16.data_ptr(),
+                proposed_buf.data_ptr(), out_block_buf.data_ptr(), 0, 0,
+                self.epi_ws.data_ptr(),
+                hs.table.data_ptr(),
+                hs.history.data_ptr(), input_engram.hist_scratch.data_ptr(),
+                hs.limbs.data_ptr(), hs.moduli.data_ptr(), hs.origins.data_ptr(),
+                g0.table.data_ptr(), g0.scales.data_ptr(),
+                g1.table.data_ptr(), g1.scales.data_ptr(),
+                input_engram.shard_embed.data_ptr(),
+                input_engram.b0.data_ptr(), input_engram.b1.data_ptr(),
+                input_engram.out_assembled.data_ptr(), input_engram.h_out.data_ptr(), input_engram.pre_out.data_ptr(),
+                input_engram.ws.data_ptr(),
+                5, 5, 1, x_is_fp32, float(draft.stages[-1].f.rms_eps),
+                n_vocab, int(self.rank * n_vocab), embed_is_fp32,
+                int(g0.start), g0_rows, g0_span,
+                int(g1.start), g1_rows, g1_span,
+                input_engram.vocab_start, int(input_engram.shard_embed.size(0)),
+                int(self.rank), self.windows, stream,
+            )
         if rc != 0:
             raise RuntimeError(f"run_ag_fused_draft_tail_input_mte failed ({rc})")
         return input_engram.out_assembled.unbind(0), input_engram.h_out, input_engram.pre_out

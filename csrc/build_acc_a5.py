@@ -42,6 +42,64 @@ MTE_FLAGS = [
     "-DV41_MTE_POLL_LIMIT=8388608",
 ]
 
+V41_ENV_SWITCHES = (
+    "V41_STRICT_EXACT",
+    "V41_MOE_AR_WIRE",
+    "V41_TARGET_MX4_K",
+    "V41_LM_HEAD_PREC",
+    "V41_KV_FP8",
+    "V41_CUT2B_WOB_OVERLAP",
+    "V41_CUT2A1_W2_DUAL",
+)
+
+
+def _parse_c_int(val: str) -> int | None:
+    m = re.match(r"^\s*(-?(?:0x[0-9a-fA-F]+|[0-9]+))[uUlL]*\s*$", val)
+    return int(m.group(1), 0) if m else None
+
+
+def resolve_v41_defines(
+    cli_defines: list[str],
+    strict_exact: bool = False,
+) -> tuple[tuple[str, ...], dict[str, int]]:
+    """Resolve V41 compile-time defines (CLI > env > csrc/v41_config.h defaults)."""
+    raw: dict[str, str] = {}
+    for name in V41_ENV_SWITCHES:
+        val = os.environ.get(name, "").strip()
+        if val:
+            raw[name] = val
+    if strict_exact:
+        raw["V41_STRICT_EXACT"] = "1"
+    for item in cli_defines:
+        tok = item.strip()
+        if not tok:
+            continue
+        if tok.startswith("-D"):
+            tok = tok[2:].strip()
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            raw[k.strip()] = v.strip()
+        else:
+            raw[tok] = "1"
+
+    flags = tuple(f"-D{k}={v}" for k, v in raw.items())
+
+    strict_val = _parse_c_int(raw.get("V41_STRICT_EXACT", "0")) or 0
+    eff: dict[str, int] = {
+        "V41_STRICT_EXACT": strict_val,
+        "V41_MOE_AR_WIRE": 0 if strict_val else 2,
+        "V41_TARGET_MX4_K": 5 if strict_val else 3,
+        "V41_LM_HEAD_PREC": 0 if strict_val else 1,
+        "V41_KV_FP8": 0 if strict_val else 1,
+        "V41_CUT2B_WOB_OVERLAP": 0 if strict_val else 1,
+        "V41_CUT2A1_W2_DUAL": 0,
+    }
+    for k, v in raw.items():
+        iv = _parse_c_int(v)
+        if iv is not None:
+            eff[k] = iv
+    return flags, eff
+
 
 @dataclass(frozen=True)
 class OpSpec:
@@ -68,6 +126,8 @@ OP_SPECS: dict[str, OpSpec] = {
     "fused_draft_layer": OpSpec("fused_draft_layer", "fused_draft_layer.asc", (), tuple(MTE_FLAGS), False),
     "fused_target_40l": OpSpec("fused_target_40l", "fused_target_40l.asc", (), tuple(MTE_FLAGS), False),
     "fused_bookend_pairs": OpSpec("fused_bookend_pairs", "fused_bookend_pairs.asc", (), tuple(MTE_FLAGS), False),
+    "super_draft_pair_a": OpSpec("super_draft_pair_a", "super_draft_pair_a.asc", (), tuple(MTE_FLAGS), False),
+    "super_target_pair_b": OpSpec("super_target_pair_b", "super_target_pair_b.asc", (), tuple(MTE_FLAGS), False),
 }
 
 ALL_OPS = tuple(OP_SPECS.keys())
@@ -182,7 +242,10 @@ def load_profiles(profile_path: Path) -> tuple[list[str], dict[str, dict]]:
 def get_op_flags(op_name: str, default_flags: list[str], profiles: dict[str, dict], extra_flags: list[str]) -> list[str]:
     entry = profiles.get(op_name)
     base = list(entry["flags"]) if entry and "flags" in entry else list(default_flags)
-    return base + list(extra_flags)
+    flags = base + list(extra_flags)
+    if op_name in ("fused_bookend_pairs", "super_draft_pair_a", "super_target_pair_b") and "--remat-frame-args" not in flags:
+        flags.append("--remat-frame-args")
+    return flags
 
 
 # ---------------------------------------------------------------------------
@@ -343,30 +406,62 @@ def _sanitize_elf_stem(base_name: str, tpl_args: str) -> str:
 
 
 def _extract_int_defines(asc_text: str) -> dict[str, int]:
-    """Extract top-level `#define NAME INT` macro definitions."""
+    """Extract top-level `#define NAME INT` macro definitions (optional u/U/l/L suffix & trailing comments)."""
     defs: dict[str, int] = {}
-    for m in re.finditer(r"^\s*#define\s+([A-Za-z_][A-Za-z0-9_]*)\s+([0-9]+)\s*$", asc_text, re.MULTILINE):
+    for m in re.finditer(
+        r"^\s*#define\s+([A-Za-z_][A-Za-z0-9_]*)\s+([0-9]+)[uUlL]*(?:\s*(?://[^\n]*|/\*.*?\*/))?\s*$",
+        asc_text,
+        re.MULTILINE,
+    ):
         defs.setdefault(m.group(1), int(m.group(2)))
     return defs
 
 
+def _eval_simple_if_expr(expr: str, defs: dict[str, int]) -> bool | None:
+    """Evaluate simple integer macro conditions (`M`, `!M`, `M == N`, `M != N`, `<`, `<=`, `>`, `>=`)."""
+    s = expr.strip()
+    m_un = re.match(r"^(!)?\s*([A-Za-z_][A-Za-z0-9_]*)\s*$", s)
+    if m_un and m_un.group(2) in defs:
+        val = bool(defs[m_un.group(2)])
+        return (not val) if m_un.group(1) == "!" else val
+    m_cmp = re.match(
+        r"^([A-Za-z_][A-Za-z0-9_]*)\s*(==|!=|<=|>=|<|>)\s*(-?(?:0x[0-9a-fA-F]+|[0-9]+))[uUlL]*$",
+        s,
+    )
+    if m_cmp and m_cmp.group(1) in defs:
+        lhs = defs[m_cmp.group(1)]
+        op = m_cmp.group(2)
+        rhs = int(m_cmp.group(3), 0)
+        if op == "==":
+            return lhs == rhs
+        if op == "!=":
+            return lhs != rhs
+        if op == "<":
+            return lhs < rhs
+        if op == "<=":
+            return lhs <= rhs
+        if op == ">":
+            return lhs > rhs
+        if op == ">=":
+            return lhs >= rhs
+    return None
+
+
 def _preprocess_simple_if(text: str, defs: dict[str, int]) -> str:
-    """Resolve `#if MACRO` / `#else` / `#endif` blocks for known integer macros."""
+    """Resolve `#if` / `#elif` / `#else` / `#endif` blocks for known integer macros."""
     lines = text.splitlines()
     out: list[str] = []
     # Stack entries: (is_known, active_branch, seen_else)
     stack: list[list] = []
     for line in lines:
         s = line.strip()
-        m_if = re.match(r"^#if\s+(!)?\s*([A-Za-z_][A-Za-z0-9_]*)\s*$", s)
-        if m_if and m_if.group(2) in defs:
-            val = bool(defs[m_if.group(2)])
-            if m_if.group(1) == "!":
-                val = not val
-            parent_on = all(st[1] for st in stack if st[0])
-            active = parent_on and val
-            stack.append([True, active, active])
-            continue
+        if s.startswith("#if ") or s.startswith("#if\t"):
+            res = _eval_simple_if_expr(s[3:], defs)
+            if res is not None:
+                parent_on = all(st[1] for st in stack if st[0])
+                active = parent_on and res
+                stack.append([True, active, active])
+                continue
         if s.startswith("#if"):
             stack.append([False, True, False])
             if all(st[1] for st in stack if st[0]):
@@ -378,17 +473,15 @@ def _preprocess_simple_if(text: str, defs: dict[str, int]) -> str:
                 stack[-1][1] = parent_on and (not stack[-1][2])
                 stack[-1][2] = True
                 continue
-        m_elif = re.match(r"^#elif\s+(!)?\s*([A-Za-z_][A-Za-z0-9_]*)\s*$", s)
-        if m_elif and stack and stack[-1][0] and m_elif.group(2) in defs:
-            val = bool(defs[m_elif.group(2)])
-            if m_elif.group(1) == "!":
-                val = not val
-            parent_on = all(st[1] for st in stack[:-1] if st[0])
-            active = parent_on and (not stack[-1][2]) and val
-            stack[-1][1] = active
-            if active:
-                stack[-1][2] = True
-            continue
+        if (s.startswith("#elif ") or s.startswith("#elif\t")) and stack and stack[-1][0]:
+            res = _eval_simple_if_expr(s[5:], defs)
+            if res is not None:
+                parent_on = all(st[1] for st in stack[:-1] if st[0])
+                active = parent_on and (not stack[-1][2]) and res
+                stack[-1][1] = active
+                if active:
+                    stack[-1][2] = True
+                continue
         if s.startswith("#endif") and stack:
             if stack[-1][0]:
                 stack.pop()
@@ -688,11 +781,14 @@ def generate_wrapper_cpp(
     op: OpSpec,
     out_dir: Path,
     symbol_map: dict[str, str] | None = None,
+    extra_defs: dict[str, int] | None = None,
 ) -> tuple[Path, list[LaunchSite]]:
     """Generate csrc/build_acc_a5/wrappers/<op>_wrapper.cpp with exact extern 'C' ABI."""
     asc_path = CSRC_DIR / op.asc_file
     asc_text = asc_path.read_text(encoding="utf-8")
     defs = _extract_int_defines(asc_text)
+    if extra_defs:
+        defs.update(extra_defs)
     preprocessed_text = _preprocess_simple_if(asc_text, defs)
     kernels = parse_kernels(preprocessed_text)
     constants_block = _extract_host_constants(preprocessed_text)
@@ -714,6 +810,8 @@ def generate_wrapper_cpp(
                 continue
             inc_text = inc_path.read_text(encoding="utf-8")
             inc_defs = _extract_int_defines(inc_text)
+            if extra_defs:
+                inc_defs.update(extra_defs)
             inc_pre = _preprocess_simple_if(inc_text, inc_defs)
             inc_consts = _extract_host_constants(inc_pre)
             for ns in sorted(missing_ns):
@@ -745,6 +843,7 @@ def generate_wrapper_cpp(
 // acc-a5 compiled ELF binaries via csrc/acc_a5_runtime.h.
 
 #include "acc_a5_runtime.h"
+#include "v41_config.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -907,6 +1006,7 @@ def export_device_ir(
     log_path: Path,
     dry_run: bool,
     ir_flags: tuple[str, ...] = (),
+    define_flags: tuple[str, ...] = (),
 ) -> tuple[Path | None, Path | None]:
     """Compile csrc/<op>.asc -> dav-c310-{cube,vec} .bc/.ll via bisheng -flto -c --cce-aicore-only."""
     ir_dir.mkdir(parents=True, exist_ok=True)
@@ -921,10 +1021,11 @@ def export_device_ir(
             "-fPIC",
             "--npu-arch=dav-3510",
             "-DASCENDC_DUMP=0",
+            *op.extra_cxx_flags,
+            *define_flags,
             "-flto",
             "-c",
             "--cce-aicore-only",
-            *op.extra_cxx_flags,
             *ir_flags,
             *extra_ir,
             *inc_flags,
@@ -1042,6 +1143,8 @@ def compile_op(
     no_disasm_audit: bool,
     dry_run: bool,
     ir_flags: tuple[str, ...] = (),
+    define_flags: tuple[str, ...] = (),
+    effective_defs: dict[str, int] | None = None,
 ) -> str:
     log_path = out_dir / f"{op.name}.log"
     if not dry_run and log_path.exists():
@@ -1054,7 +1157,7 @@ def compile_op(
     if wrappers_only and sym_map_path.is_file():
         existing_sym_map = json.loads(sym_map_path.read_text(encoding="utf-8"))
 
-    wrapper_path, sites = generate_wrapper_cpp(op, out_dir, symbol_map=existing_sym_map)
+    wrapper_path, sites = generate_wrapper_cpp(op, out_dir, symbol_map=existing_sym_map, extra_defs=effective_defs)
     if generate_only:
         return f"[GEN] {op.name}: {wrapper_path.name} ({len(sites)} launch sites)"
 
@@ -1079,7 +1182,7 @@ def compile_op(
         assert asc_home is not None
         cube_ll, vec_ll = export_device_ir(
             op, ir_dir, asc_home, ccec, llvm_link, llvm_dis, need_cube, need_vec, log_path, dry_run,
-            ir_flags=op_ir_flags,
+            ir_flags=op_ir_flags, define_flags=define_flags,
         )
         return f"[IR] {op.name}: cube={cube_ll.name if cube_ll else '-'} vec={vec_ll.name if vec_ll else '-'}"
 
@@ -1098,7 +1201,7 @@ def compile_op(
             assert asc_home is not None
             cube_ll, vec_ll = export_device_ir(
                 op, ir_dir, asc_home, ccec, llvm_link, llvm_dis, need_cube, need_vec, log_path, dry_run,
-                ir_flags=op_ir_flags,
+                ir_flags=op_ir_flags, define_flags=define_flags,
             )
 
         # Resolve exact mangled kernel symbols from both exported .ll files
@@ -1133,7 +1236,7 @@ def compile_op(
         # Save resolved symbol map & regenerate wrapper with resolved exact ELF symbol names
         if symbol_map and not dry_run:
             sym_map_path.write_text(json.dumps(symbol_map, indent=2) + "\n", encoding="utf-8")
-            wrapper_path, _ = generate_wrapper_cpp(op, out_dir, symbol_map=symbol_map)
+            wrapper_path, _ = generate_wrapper_cpp(op, out_dir, symbol_map=symbol_map, extra_defs=effective_defs)
 
         if elf_only:
             return f"[ELF] {op.name}: compiled {len(unique_sites)} ELFs"
@@ -1161,6 +1264,7 @@ def compile_op(
         "-shared",
         f'-DTPOT41_ACC_A5_ELF_DIR_DEFAULT="{out_dir / "elfs"}"',
         *op.extra_cxx_flags,
+        *define_flags,
         f"-I{CSRC_DIR}",
         f"-I{asc_home / 'include'}",
         f"-I{asc_home / 'include' / 'hccl'}",
@@ -1189,6 +1293,26 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR, help="Output directory (default: csrc/build_acc_a5)")
     p.add_argument("--jobs", "-j", type=int, default=min(4, os.cpu_count() or 1), help="Parallel build jobs")
     p.add_argument("--extra-flag", action="append", default=[], help="Extra flag passed to acc-a5-native (repeatable)")
+    p.add_argument(
+        "--strict-exact",
+        action="store_true",
+        help="Preset -DV41_STRICT_EXACT=1 (locks all un-overridden V41_* switches to strict bit-exact zero-loss values)",
+    )
+    p.add_argument(
+        "--define",
+        action="append",
+        default=[],
+        metavar="NAME[=VAL]",
+        help="Define compile-time macro passed to device IR export & host C++ compilation (repeatable; CLI overrides env)",
+    )
+    p.add_argument(
+        "-D",
+        dest="short_defines",
+        action="append",
+        default=[],
+        metavar="NAME[=VAL]",
+        help="Short form of --define NAME[=VAL] (e.g. -DV41_LM_HEAD_PREC=0)",
+    )
     p.add_argument("--build-compiler", action="store_true", help="Auto-build 3rdparty/acc-a5 if acc-a5-native is missing")
     p.add_argument("--generate-only", action="store_true", help="Only generate host wrapper .cpp files (no CANN required)")
     p.add_argument("--ir-only", action="store_true", help="Only export device .ll/.bc IR via ccec -flto")
@@ -1223,6 +1347,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     cxx = None if (args.generate_only or args.ir_only or args.elf_only) else (os.environ.get("CXX") or shutil.which("g++") or shutil.which("c++") or shutil.which("clang++"))
 
+    define_flags, effective_defs = resolve_v41_defines(
+        list(args.define) + list(args.short_defines),
+        strict_exact=args.strict_exact,
+    )
+    print(
+        f"[build_acc_a5] defines: {' '.join(define_flags) if define_flags else '(v41_config.h defaults)'} "
+        f"[strict={effective_defs['V41_STRICT_EXACT']} moe_wire={effective_defs['V41_MOE_AR_WIRE']} "
+        f"target_k={effective_defs['V41_TARGET_MX4_K']} lm_head={effective_defs['V41_LM_HEAD_PREC']} "
+        f"kv_fp8={effective_defs['V41_KV_FP8']} cut2b={effective_defs['V41_CUT2B_WOB_OVERLAP']} "
+        f"cut2a1={effective_defs['V41_CUT2A1_W2_DUAL']}]"
+    )
+
     rc = 0
     with ThreadPoolExecutor(max_workers=max(1, args.jobs)) as pool:
         futs = {}
@@ -1249,6 +1385,8 @@ def main(argv: list[str] | None = None) -> int:
                 args.no_disasm_audit,
                 args.dry_run,
                 op_ir_flags,
+                define_flags,
+                effective_defs,
             )
             futs[fut] = op_name
 

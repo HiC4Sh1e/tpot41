@@ -155,8 +155,8 @@ class FusedNormalMoE:
             )
 
             hc_shard_mode = os.environ.get("TPOT41_HC_SHARD", "attn").strip().lower()
-            use_attn_hcs = (self.windows is not None) and (hc_shard_mode in ("1", "attn"))
-            use_moe_hcs = (self.windows is not None) and (hc_shard_mode in ("1", "moe"))
+            use_attn_hcs = (self.windows is not None) and (hc_shard_mode in ("1", "piggy", "attn"))
+            use_moe_hcs = (self.windows is not None) and (hc_shard_mode in ("1", "piggy", "moe", "w13"))
             if use_attn_hcs:
                 attn_fn_packed = _pack_hc_fn_fp32_sharded(hc.fn, self.rank)
                 attn_fn_sharded_ptr = attn_fn_packed.data_ptr()
@@ -486,6 +486,7 @@ class FusedIndexedMoE:
         self.layer_states: dict[int, SimpleNamespace] = {}
         last_bank: torch.Tensor | None = None
         last_keys: torch.Tensor | None = None
+        last_keys_mx4: torch.Tensor | None = None
         last_allowed: torch.Tensor | None = None
 
         for idx, dec_layer in enumerate(layers):
@@ -501,15 +502,19 @@ class FusedIndexedMoE:
             if source:
                 bank = a.kv
                 keys = a.keys
-                last_bank, last_keys = bank, keys
+                keys_mx4 = a.keys_mx4
+                if a.keys_mx4_stride != int(idx_st["pad"]):
+                    raise RuntimeError(f"keys_mx4_stride mismatch at L{idx}: {a.keys_mx4_stride} != {idx_st['pad']}")
+                last_bank, last_keys, last_keys_mx4 = bank, keys, keys_mx4
                 allowed = idx_st["allowed"] if source == 1 else None
                 if source == 1:
                     last_allowed = allowed
             else:
-                if last_bank is None or last_keys is None:
+                if last_bank is None or last_keys is None or last_keys_mx4 is None:
                     raise RuntimeError(f"Indexed layer {idx} has source=0 before any producer IndexedAttn layer")
                 bank = last_bank.as_strided((1, capacity, 512), last_bank.stride())
                 keys = last_keys.as_strided((1, capacity, 128), last_keys.stride())
+                keys_mx4 = last_keys_mx4
                 allowed = last_allowed
 
             engram_qk_ptr = (
@@ -546,7 +551,7 @@ class FusedIndexedMoE:
             entries[21] = w["indexer.k_norm.weight"].data_ptr() if source else 0
             entries[22] = a.table.data_ptr()
             entries[23] = bank.data_ptr()
-            entries[24] = keys.data_ptr()
+            entries[24] = keys_mx4.data_ptr()
             entries[25] = a.ring.data_ptr()
             entries[26] = w["attn_sink"].data_ptr()
             entries[27] = mxw["b_wa"].data_ptr()
@@ -617,7 +622,7 @@ class FusedIndexedMoE:
             entries[88] = moe_v["next_post"].data_ptr()
             entries[89] = moe_v["next_comb"].data_ptr()
             hc_shard_mode = os.environ.get("TPOT41_HC_SHARD", "attn").strip().lower()
-            use_moe_hcs = (self.windows is not None) and (hc_shard_mode in ("1", "moe"))
+            use_moe_hcs = (self.windows is not None) and (hc_shard_mode in ("1", "piggy", "moe", "w13"))
             if use_moe_hcs:
                 moe_fn_packed = _pack_hc_fn_fp32_sharded(moe_v["fn"], self.rank)
                 entries[90] = moe_fn_packed.data_ptr()
@@ -634,9 +639,10 @@ class FusedIndexedMoE:
                 desc=_alloc_desc_64b_n(entries, IDX_DESC_ENTRIES, dev),
                 source=int(source),
                 pad=int(idx_st["pad"]),
-                full_tiles=int(keys.size(1) // 64),
+                full_tiles=int(capacity // 64),
                 bank=bank,
                 keys=keys,
+                keys_mx4=keys_mx4,
                 allowed=allowed,
                 hc_y=idx_st["hc_y"],
                 picks=idx_st["picks"],
@@ -720,6 +726,7 @@ class FusedIndexedMoE:
         if st.source:
             a.shared["latent"] = st.bank[:1, :width]
             a.shared["keys"] = st.keys[:1, :width]
+            a.shared["keys_mx4"] = st.keys_mx4
         if st.source == 1:
             a.shared["_spec_allowed"] = st.allowed
         a.shared["picks"] = st.picks
@@ -1384,6 +1391,7 @@ class FusedTarget40L:
             if st.source:
                 a.shared["latent"] = st.bank[:1, :width]
                 a.shared["keys"] = st.keys[:1, :width]
+                a.shared["keys_mx4"] = st.keys_mx4
             if st.source == 1:
                 a.shared["_spec_allowed"] = st.allowed
             a.shared["picks"] = st.picks
@@ -1400,3 +1408,369 @@ class FusedTarget40L:
             st_last.moe_next_comb,
             self._pair_inputs,
         )
+
+
+def _f32_to_u32(val: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", float(val)))[0]
+
+
+class SuperDraftPairA:
+    """Wave-63A SuperKernel A: Fused persistent Draft 3L (JE + L0LUT) + PairA (DraftTail + InputEngram)."""
+
+    def __init__(self, fused_draft_layer: FusedDraftLayer, spec_ops, so_path: str | Path | None = None):
+        path = get_lib_path("libsuper_draft_pair_a.so", so_path)
+        self.lib = ctypes.CDLL(str(path))
+        p, u32, f32 = ctypes.c_void_p, ctypes.c_uint, ctypes.c_float
+        argtypes = [
+            p, p, u32,               # je_desc, desc_chain, num_stages
+            p, p, p,                 # h_in, pre_in, rope_table
+            u32, u32, u32,           # rows, hc_rounds, rank
+            f32, f32, f32,           # attn_eps, attn_hc_eps, attn_hc_rms_eps
+            f32, f32, f32, f32,      # moe_temp, moe_scale, moe_hc_eps, moe_hc_rms_eps
+            p, ctypes.POINTER(p), p, # pair_a_desc, windows, stream
+        ]
+        self.fns: dict[str, object] = {}
+        for mode, sym in (
+            ("mx8", "ag_run_super_draft_pair_a_l0lut_comm_bf16_mx8"),
+            ("bf16", "ag_run_super_draft_pair_a_l0lut_comm_bf16_bf16"),
+            ("mx4", "ag_run_super_draft_pair_a_l0lut_comm_bf16_mx4"),
+            ("local_mx8", "ag_run_super_draft_pair_a_l0lut_local_mx8"),
+        ):
+            fn = getattr(self.lib, sym, None)
+            if fn is not None:
+                fn.argtypes = argtypes
+                fn.restype = ctypes.c_int
+                self.fns[mode] = fn
+        self.fdl = fused_draft_layer
+        self.spec_ops = spec_ops
+        self._pa_desc_cache: dict[tuple[int, ...], torch.Tensor] = {}
+
+    def __call__(
+        self,
+        ids: torch.Tensor,
+        shard_embed: torch.Tensor,
+        journal,
+        history: torch.Tensor,
+        cursor: torch.Tensor,
+        rope_table: torch.Tensor,
+        rope_window: torch.Tensor,
+        h: torch.Tensor,
+        pre: torch.Tensor,
+        draft,
+        input_engram,
+        anchor_token: torch.Tensor,
+        proposed_buf: torch.Tensor,
+        out_block_buf: torch.Tensor,
+        *,
+        T: int = 6,
+        start_pos: int,
+        stop: int,
+        repeat: int = 4,
+    ):
+        fdl = self.fdl
+        sp = self.spec_ops
+        if not hasattr(fdl, "_desc_chain"):
+            fdl.build_chain()
+        ids_c = ids.contiguous()
+        rows_per_rank, dim = shard_embed.shape
+        num_tokens = int(ids_c.numel())
+        l0_lut_ptr = int(fdl.l0_lut.data_ptr())
+        je_entries = (
+            ids_c.data_ptr(),
+            shard_embed.data_ptr(),
+            journal.rings.data_ptr(),
+            journal.bank.data_ptr(),
+            journal.log.data_ptr(),
+            history.data_ptr(),
+            journal.history.data_ptr(),
+            cursor.data_ptr(),
+            rope_table.data_ptr(),
+            rope_window.data_ptr(),
+            num_tokens | (int(rows_per_rank) << 32),
+            int(dim) | (int(repeat) << 32),
+            int(T) | (int(journal.cap) << 32),
+            int(start_pos) | (int(stop) << 32),
+            l0_lut_ptr,
+            0,
+        )
+        je_desc = fdl._je_desc_cache.get(je_entries)
+        if je_desc is None:
+            je_desc = _alloc_desc_64b_n(list(je_entries), 16, h.device)
+            fdl._je_desc_cache[je_entries] = je_desc
+
+        hs = input_engram.hash_state
+        g0, g1 = input_engram.g0, input_engram.g1
+        g0_rows, g1_rows = int(g0.rows), int(g1.rows)
+        g0_span = (g0_rows + 7) // 8
+        g1_span = (g1_rows + 7) // 8
+        n_vocab = int(draft.model.head.size(0))
+        embed_is_fp32 = 1 if draft.markov_embed.dtype == torch.float32 else 0
+
+        pa_entries = (
+            draft.norm.contiguous().data_ptr(),
+            sp.draft_head_b.data_ptr(),
+            sp.draft_head_sb.data_ptr(),
+            anchor_token.contiguous().data_ptr(),
+            draft.markov_embed.contiguous().data_ptr(),
+            sp.markov_head_bf16.data_ptr(),
+            proposed_buf.data_ptr(),
+            out_block_buf.data_ptr(),
+            0,
+            0,
+            sp.epi_ws.data_ptr(),
+            hs.table.data_ptr(),
+            hs.history.data_ptr(),
+            input_engram.hist_scratch.data_ptr(),
+            hs.limbs.data_ptr(),
+            hs.moduli.data_ptr(),
+            hs.origins.data_ptr(),
+            g0.table.data_ptr(),
+            g0.scales.data_ptr(),
+            g1.table.data_ptr(),
+            g1.scales.data_ptr(),
+            input_engram.shard_embed.data_ptr(),
+            input_engram.b0.data_ptr(),
+            input_engram.b1.data_ptr(),
+            input_engram.out_assembled.data_ptr(),
+            input_engram.h_out.data_ptr(),
+            input_engram.pre_out.data_ptr(),
+            input_engram.ws.data_ptr(),
+            5,  # B_in
+            5,  # steps
+            1,  # ffn_slots
+            1,  # x_is_fp32 (Draft L2 moe_out is FP32)
+            _f32_to_u32(float(draft.stages[-1].f.rms_eps)),
+            n_vocab,
+            int(fdl.rank * n_vocab),
+            embed_is_fp32,
+            int(g0.start) & 0xFFFFFFFF,
+            g0_rows,
+            g0_span,
+            int(g1.start) & 0xFFFFFFFF,
+            g1_rows,
+            g1_span,
+            int(input_engram.vocab_start) & 0xFFFFFFFF,
+            int(input_engram.shard_embed.size(0)) & 0xFFFFFFFF,
+            0,
+            0,
+            0,
+            0,
+        )
+        pa_desc = self._pa_desc_cache.get(pa_entries)
+        if pa_desc is None:
+            pa_desc = _alloc_desc_64b_n(list(pa_entries), 48, h.device)
+            self._pa_desc_cache[pa_entries] = pa_desc
+
+        st0 = fdl.stage_states[0]
+        h_c, pre_c = h.contiguous(), pre.contiguous()
+        stream = int(torch.npu.current_stream(h_c.device).npu_stream)
+        fn = self.fns[sp.draft_head_mode]
+        rc = fn(
+            je_desc.data_ptr(),
+            fdl._desc_chain.data_ptr(),
+            int(len(fdl.stage_states)),
+            h_c.data_ptr(),
+            pre_c.data_ptr(),
+            rope_window.data_ptr(),
+            num_tokens,
+            int(st0.hc_rounds),
+            int(fdl.rank),
+            st0.attn_eps,
+            st0.attn_hc_eps,
+            st0.attn_hc_rms_eps,
+            st0.moe_temp,
+            st0.moe_scale,
+            st0.moe_hc_eps,
+            st0.moe_hc_rms_eps,
+            pa_desc.data_ptr(),
+            fdl.windows,
+            stream,
+        )
+        if rc != 0:
+            raise RuntimeError(f"SuperDraftPairA failed (mode={sp.draft_head_mode}, rc={rc})")
+        return input_engram.out_assembled.unbind(0), input_engram.h_out, input_engram.pre_out
+
+
+class SuperTargetPairB:
+    """Wave-63A SuperKernel B: Fused persistent Target 40L (comm_prod) + cold-outlined PairB (Verifier + Seed)."""
+
+    def __init__(self, fused_target_40l: FusedTarget40L, spec_ops, so_path: str | Path | None = None):
+        path = get_lib_path("libsuper_target_pair_b.so", so_path)
+        self.lib = ctypes.CDLL(str(path))
+        p = ctypes.c_void_p
+        argtypes = _FUSED_TARGET_40L_COMMON_ARGTYPES + [p, ctypes.POINTER(p), p]
+        self.fn_comm_prod = self.lib.ag_run_super_target_40l_pair_b_comm_prod
+        self.fn_comm_prod.argtypes = argtypes
+        self.fn_comm_prod.restype = ctypes.c_int
+        self.fn_comm = getattr(self.lib, "ag_run_super_target_40l_pair_b_comm", None)
+        if self.fn_comm is not None:
+            self.fn_comm.argtypes = argtypes
+            self.fn_comm.restype = ctypes.c_int
+        self.ft40 = fused_target_40l
+        self.spec_ops = spec_ops
+        self._pb_desc_cache: dict[tuple[int, ...], torch.Tensor] = {}
+
+    def __call__(
+        self,
+        h: torch.Tensor,
+        pre: torch.Tensor,
+        pos: int,
+        cursor: torch.Tensor,
+        *,
+        tap: torch.Tensor,
+        engram_kvs: list[torch.Tensor] | tuple[torch.Tensor, torch.Tensor],
+        tails: torch.Tensor,
+        l0_ids: torch.Tensor | None,
+        model,
+        draft,
+        journal,
+        block: torch.Tensor,
+        target_buf: torch.Tensor,
+        keep: torch.Tensor,
+        accepted: torch.Tensor,
+        token: torch.Tensor,
+        words: torch.Tensor,
+        history: torch.Tensor,
+        seed_hidden: torch.Tensor,
+        start_pos: int,
+        stop: int,
+        prev_cursor_out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        ft40 = self.ft40
+        sp = self.spec_ops
+        prev_cur = sp.prev_cursor if prev_cursor_out is None else prev_cursor_out
+        st = sp.seed_scratch
+        x2, x8, x14 = ft40._pair_inputs
+        n_vocab = int(model.head.size(0))
+
+        pb_entries = (
+            model.norm.contiguous().data_ptr(),
+            sp.head_b_mx.data_ptr(),
+            sp.head_sb_mx.data_ptr(),
+            model.head.contiguous().data_ptr(),
+            block.contiguous().data_ptr(),
+            target_buf.data_ptr(),
+            0,
+            0,
+            0,
+            cursor.data_ptr(),
+            keep.data_ptr(),
+            accepted.data_ptr(),
+            0,
+            prev_cur.data_ptr(),
+            journal.rings.data_ptr(),
+            journal.bank.data_ptr(),
+            journal.log.data_ptr(),
+            history.data_ptr(),
+            journal.history.data_ptr(),
+            journal.table.data_ptr(),
+            x2.contiguous().data_ptr(),
+            x8.contiguous().data_ptr(),
+            x14.contiguous().data_ptr(),
+            tails.contiguous().data_ptr(),
+            token.data_ptr(),
+            words.data_ptr(),
+            0,
+            0,
+            sp.epi_ws.data_ptr(),
+            seed_hidden.contiguous().data_ptr(),
+            sp.b_wm_tp8.data_ptr(),
+            sp.sb_wm_tp8.data_ptr(),
+            draft.main_norm.data_ptr(),
+            sp.b_wk.data_ptr(),
+            sp.sb_wk.data_ptr(),
+            draft.seed_norm.data_ptr(),
+            draft.table.data_ptr(),
+            draft.stages[0].ring.data_ptr(),
+            draft.stages[1].ring.data_ptr(),
+            draft.stages[2].ring.data_ptr(),
+            st["a_x"].data_ptr(),
+            st["sa_x"].data_ptr(),
+            st["main_f32"].data_ptr(),
+            st["a_main"].data_ptr(),
+            st["sa_main"].data_ptr(),
+            st["sa_tmp"].data_ptr(),
+            st["kv_f32"].data_ptr(),
+            6,  # T
+            1,  # ffn_slots
+            1,  # x_is_fp32 (Target L39 moe_out is FP32)
+            _f32_to_u32(float(model.layers[-1].f.rms_eps)),
+            n_vocab,
+            int(ft40.rank * n_vocab),
+            int(journal.cap),
+            int(start_pos),
+            int(stop),
+            1,  # advance_cursor
+            _f32_to_u32(float(draft.c.norm_eps)),
+            1,  # seed_quant
+            0,
+            0,
+            0,
+            0,
+            0,
+        )
+        pb_desc = self._pb_desc_cache.get(pb_entries)
+        if pb_desc is None:
+            pb_desc = _alloc_desc_64b_n(list(pb_entries), 64, h.device)
+            self._pb_desc_cache[pb_entries] = pb_desc
+
+        h_c, pre_c = h.contiguous(), pre.contiguous()
+        kv0 = engram_kvs[0].contiguous()
+        kv1 = engram_kvs[1].contiguous()
+        tails_c = tails.contiguous()
+        tap_c = tap.contiguous()
+        l0_ids_ptr = (
+            int(l0_ids.contiguous().data_ptr())
+            if (ft40.target_l0_lut is not None and l0_ids is not None)
+            else 0
+        )
+        st0 = ft40._st0
+        stream = int(torch.npu.current_stream(h_c.device).npu_stream)
+        common = (
+            ft40._meta_buf.data_ptr(),
+            int(ft40.num_layers),
+            h_c.data_ptr(),
+            pre_c.data_ptr(),
+            tap_c.data_ptr(),
+            kv0.data_ptr(),
+            kv1.data_ptr(),
+            tails_c.data_ptr(),
+            cursor.data_ptr(),
+            l0_ids_ptr,
+            int(pos),
+            int(st0.hc_rounds),
+            int(ft40.rank),
+            st0.attn_eps,
+            st0.attn_hc_eps,
+            st0.attn_hc_rms_eps,
+            st0.moe_temp,
+            st0.moe_scale,
+            st0.moe_hc_eps,
+            st0.moe_hc_rms_eps,
+        )
+        if ft40.target_l0_lut is not None and l0_ids_ptr != 0 and ft40._hc_shard_mode == "attn":
+            rc = self.fn_comm_prod(*common, pb_desc.data_ptr(), ft40.windows, stream)
+        elif self.fn_comm is not None:
+            rc = self.fn_comm(*common, pb_desc.data_ptr(), ft40.windows, stream)
+        else:
+            raise RuntimeError("SuperTargetPairB requires L0-LUT + TPOT41_HC_SHARD=attn")
+        if rc != 0:
+            raise RuntimeError(f"SuperTargetPairB failed (rc={rc})")
+
+        for _, st_n in ft40._normal_layers:
+            st_n.attn.batch = 1
+            st_n.attn.next_pos = pos + 6
+        for _, st_i in ft40._indexed_layers:
+            a = st_i.attn
+            width = (pos + 6) // a.r
+            if st_i.source:
+                a.shared["latent"] = st_i.bank[:1, :width]
+                a.shared["keys"] = st_i.keys[:1, :width]
+                a.shared["keys_mx4"] = st_i.keys_mx4
+            if st_i.source == 1:
+                a.shared["_spec_allowed"] = st_i.allowed
+            a.shared["picks"] = st_i.picks
+            a.shared["spec_kv"] = st_i.picked
+            a.batch = 1
+            a.next_pos = pos + 6
+        return prev_cur

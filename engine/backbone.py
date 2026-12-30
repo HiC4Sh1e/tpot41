@@ -7,7 +7,6 @@ import math
 import os
 from pathlib import Path
 import time
-from types import SimpleNamespace
 
 import numpy as np
 import torch
@@ -20,7 +19,14 @@ from .comm import CommOps, DirectReduce, WORLD
 from .ops_attn import DraftAttn, IndexedAttn, NormalAttn
 from .ops_ffn import DraftMoE, TargetMoE
 from .ops_spec import InputEngram, SpecOps
-from .ops_fused import FusedDraftLayer, FusedIndexedMoE, FusedNormalMoE, FusedTarget40L
+from .ops_fused import (
+    FusedDraftLayer,
+    FusedIndexedMoE,
+    FusedNormalMoE,
+    FusedTarget40L,
+    SuperDraftPairA,
+    SuperTargetPairB,
+)
 
 BASE_POS = 1024
 PAIRS = (2, 8, 14)
@@ -95,6 +101,101 @@ def _quant(x: torch.Tensor, bits: int = 8, group: int = 32) -> torch.Tensor:
         step = torch.where(mag < 2.0, 0.5, torch.where(mag < 4.0, 1.0, 2.0))
         y = (u / step).round() * step
     return (y * scale).reshape_as(x).to(x.dtype)
+
+
+_E4M3_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def _e4m3_lut(device: torch.device) -> torch.Tensor:
+    lut = _E4M3_LUT_CACHE.get(device)
+    if lut is None:
+        vals = []
+        for b in range(256):
+            s = -1.0 if (b & 0x80) else 1.0
+            e = (b >> 3) & 0xF
+            m = b & 0x7
+            if e == 0:
+                v = s * (m * (2.0**-9))
+            elif e == 15 and m == 7:
+                v = 0.0
+            else:
+                v = s * (1.0 + m / 8.0) * (2.0 ** (e - 7))
+            vals.append(v)
+        lut = torch.tensor(vals, dtype=torch.float32, device=device)
+        _E4M3_LUT_CACHE[device] = lut
+    return lut
+
+
+def _pack_pertok_fp8_544b(x: torch.Tensor) -> torch.Tensor:
+    """Pack [..., 512] BF16/FP32 -> [..., 544] uint8 ([512B e4m3fn | 4B f32 scale | 28B zero])."""
+    xf = x.float()
+    pk = xf.abs().amax(dim=-1, keepdim=True).clamp_min(1.0e-6)
+    scale = (pk * (1.0 / 448.0)).to(torch.float32)
+    u = (xf * (448.0 / pk)).clamp(-448.0, 448.0)
+    sign = (u < 0).to(torch.int32) << 7
+    a = u.abs()
+    sub_q = (a * 512.0).round().to(torch.int32)
+    a_safe = a.clamp_min(2.0**-6)
+    e = a_safe.log2().floor().to(torch.int32)
+    step = 2.0 ** (e - 3).float()
+    m_tot = (a_safe / step).round().to(torch.int32)
+    carry = m_tot >= 16
+    e = e + carry.to(torch.int32)
+    m_tot = torch.where(carry, torch.full_like(m_tot, 8), m_tot)
+    norm_q = (((e + 7) << 3) | (m_tot - 8)).clamp(0, 0x7E)
+    code = (sign | torch.where(a < 0.015625, sub_q, norm_q)).to(torch.uint8)
+    out = torch.zeros((*xf.shape[:-1], 544), dtype=torch.uint8, device=x.device)
+    out[..., :512].copy_(code)
+    out[..., 512:516].copy_(scale.contiguous().view(torch.uint8))
+    return out
+
+
+def _unpack_pertok_fp8_544b(p: torch.Tensor, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+    """Unpack [..., 544] uint8 Per-Token FP8 -> [..., 512] BF16/FP32."""
+    code = p[..., :512].to(torch.int64)
+    scale = p[..., 512:516].contiguous().view(torch.float32)
+    return (_e4m3_lut(p.device)[code] * scale).to(dtype)
+
+
+def _pack_mxfp4_keys_68b(rot_key: torch.Tensor, dst_u8: torch.Tensor, left: int, stride: int) -> None:
+    """Pack rotated Indexer K rows [1, N, 128] into native 68 B/row OCP MXFP4 (0-ULP bit-exact with device S0).
+
+    Layout inside contiguous `dst_u8` (`stride * 68` bytes):
+      - `keys_fp4 = dst_u8[0 : stride * 64]`          : `[stride, 64]` uint8 (`fp4x2_e2m1_t`, lo nibble = even)
+      - `keys_s   = dst_u8[stride * 64 : stride * 68]` : `[stride // 16, 2, 16, 2]` uint8 (`fp8_e8m0_t` l12l0b_mx)
+    """
+    n = int(rot_key.size(1))
+    if n <= 0:
+        return
+    z = rot_key[0].to(torch.bfloat16).float().view(n, 4, 32)
+    mag = z.abs()
+    peaks = mag.amax(-1, keepdim=True).clamp_min(7.052966104933725e-38)
+    adj = peaks.view(torch.int32) + 0x003FFFFF
+    exps = ((adj >> 23) - 2).clamp(0, 255)
+    s = (exps << 23).view(torch.float32)
+
+    low = torch.where(mag < (0.75 * s), 1, 2)
+    low = torch.where((0.25 * s) < mag, low, 0)
+    mid = torch.where((2.50 * s) < mag, 5, 4)
+    mid = torch.where(mag < (1.75 * s), 3, mid)
+    high = torch.where((5.00 * s) < mag, 7, 6)
+    qidx = torch.where(mag < (3.50 * s), mid, high)
+    qidx = torch.where((1.25 * s) < mag, qidx, low)
+    nib = torch.where(z < 0.0, qidx | 8, qidx).to(torch.uint8).view(n, 64, 2)
+    fp4 = (nib[..., 0] | (nib[..., 1] << 4)).reshape(-1)
+    dst_u8[left * 64 : (left + n) * 64].copy_(fp4)
+
+    exps_u8 = exps.squeeze(-1).to(torch.uint8)  # [n, 4]
+    ks = dst_u8[stride * 64 : stride * 68].view(stride // 16, 2, 16, 2)
+    right = left + n
+    b0, b1 = left >> 4, (right - 1) >> 4
+    if (left & 15) == 0 and (right & 15) == 0:
+        ks[b0 : b1 + 1].copy_(exps_u8.view(-1, 16, 2, 2).permute(0, 2, 1, 3))
+    else:
+        cur = ks[b0 : b1 + 1].permute(0, 2, 1, 3).reshape(-1, 4).clone()
+        off = left - (b0 << 4)
+        cur[off : off + n].copy_(exps_u8)
+        ks[b0 : b1 + 1].copy_(cur.view(-1, 16, 2, 2).permute(0, 2, 1, 3))
 
 
 def _rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -388,9 +489,12 @@ class Attention:
             shared[table_key] = _rope_table(cfg, bool(self.r), self.qkv.device)
         self.table = shared[table_key]
         self.ring = self.qkv.new_empty(1, cfg.window_size, cfg.head_dim)
+        self.kv_fp8 = False
         # Bound to unified pre-reserved 512K Journal.bank in Journal.__init__
         self.kv = None
         self.keys = None
+        self.keys_mx4 = None
+        self.keys_mx4_stride = 0
         self.next_pos = self.batch = 0
         self.tail = None
 
@@ -400,21 +504,31 @@ class Attention:
         ring = self.ring[:b]
         end = pos + t
         if t == 1:
+            if self.kv_fp8:
+                ring[:, pos % win].copy_(_pack_pertok_fp8_544b(kv[:, 0]))
+                return _unpack_pertok_fp8_544b(ring[:, : min(end, win)], kv.dtype)[:, None], None
             ring[:, pos % win].copy_(kv[:, 0])
             return ring[:, None, : min(end, win)], None
         prev = min(pos, win - 1)
         if prev:
             first = (pos - prev) % win
-            tail = ring[:, first : first + prev]
-            bank = torch.cat((tail, ring[:, : prev - tail.size(1)], kv), 1)
+            ring_bf = _unpack_pertok_fp8_544b(ring, kv.dtype) if self.kv_fp8 else ring
+            tail = ring_bf[:, first : first + prev]
+            bank = torch.cat((tail, ring_bf[:, : prev - tail.size(1)], kv), 1)
         else:
             bank = kv
         take = min(t, win)
         slot = (end - take) % win
         n = min(take, win - slot)
-        ring[:, slot : slot + n].copy_(kv[:, t - take : t - take + n])
-        if n < take:
-            ring[:, : take - n].copy_(kv[:, n - take :])
+        if self.kv_fp8:
+            packed = _pack_pertok_fp8_544b(kv[:, t - take :])
+            ring[:, slot : slot + n].copy_(packed[:, :n])
+            if n < take:
+                ring[:, : take - n].copy_(packed[:, n:])
+        else:
+            ring[:, slot : slot + n].copy_(kv[:, t - take : t - take + n])
+            if n < take:
+                ring[:, : take - n].copy_(kv[:, n - take :])
         w = min(end, win)
         pad = w - 1 - prev
         if pad:
@@ -448,8 +562,14 @@ class Attention:
         if self.need_index:
             key = F.linear(latent, w["indexer.wk.weight"])
             key = _rmsnorm(key, w["indexer.k_norm.weight"], c.norm_eps)
-            self.keys[:1, left:right].copy_(_quant(_rotate(key, table), 4, 32))
-        self.kv[:1, left:right].copy_(_quant(_rotate(latent, table), 4, 16))
+            rot_key = _rotate(key, table)
+            self.keys[:1, left:right].copy_(_quant(rot_key, 4, 32))
+            if self.keys_mx4 is not None:
+                _pack_mxfp4_keys_68b(rot_key, self.keys_mx4, left, self.keys_mx4_stride)
+        if self.kv_fp8:
+            self.kv[:1, left:right].copy_(_pack_pertok_fp8_544b(_rotate(latent, table)))
+        else:
+            self.kv[:1, left:right].copy_(_quant(_rotate(latent, table), 4, 16))
 
     def _select(self, x: torch.Tensor, index_q: torch.Tensor, pos: int, keys: torch.Tensor):
         c, w = self.c, self.w
@@ -498,6 +618,8 @@ class Attention:
             self.shared["latent"] = self.kv[:b, :width]
             if self.need_index:
                 self.shared["keys"] = self.keys[:b, :width]
+                if self.keys_mx4 is not None:
+                    self.shared["keys_mx4"] = self.keys_mx4
         latent = self.shared["latent"]
         if self.rank_indices:
             picks = None if width <= self.c.index_topk else self._select(x, index_q, pos, self.shared["keys"])
@@ -533,7 +655,8 @@ class Attention:
             memory, picks = self._compressed(x, index_q, pos)
         if t == 1:
             if memory is not None and memory.size(1):
-                window = torch.cat((window, memory[:, None]), dim=2)
+                mem_bf = _unpack_pertok_fp8_544b(memory, x.dtype) if self.kv_fp8 else memory
+                window = torch.cat((window, mem_bf[:, None]), dim=2)
             mixed = _attend(_rotate(q, table), window, None, sink)
         else:
             q_rot = _rotate(q, table)
@@ -546,7 +669,8 @@ class Attention:
                 bad = None if mask is None else mask[:, lo:hi]
                 if memory is not None and memory.size(1):
                     if picks is None:
-                        comp = memory[:, None].expand(b, hi - lo, -1, -1)
+                        mem_bf = _unpack_pertok_fp8_544b(memory, x.dtype) if self.kv_fp8 else memory
+                        comp = mem_bf[:, None].expand(b, hi - lo, -1, -1)
                         visible = torch.arange(pos + lo + 1, pos + hi + 1, device=x.device) // self.r
                         invalid = (torch.arange(memory.size(1), device=x.device) >= visible[:, None])[None].expand(
                             b, -1, -1
@@ -554,8 +678,11 @@ class Attention:
                     else:
                         sel = picks[:, lo:hi]
                         invalid = sel < 0
-                        idx = sel.clamp_min(0).flatten(1)[:, :, None].expand(-1, -1, c.head_dim)
-                        comp = memory.gather(1, idx).view(b, hi - lo, -1, c.head_dim)
+                        mem_dim = memory.size(-1)
+                        idx = sel.clamp_min(0).flatten(1)[:, :, None].expand(-1, -1, mem_dim)
+                        comp = memory.gather(1, idx).view(b, hi - lo, -1, mem_dim)
+                        if self.kv_fp8:
+                            comp = _unpack_pertok_fp8_544b(comp, x.dtype)
                     bad = F.pad(invalid, (bank.size(2), 0), value=False) if bad is None else torch.cat((bad, invalid), 2)
                     bank = torch.cat((bank, comp), dim=2)
                 outputs.append(_attend(q_rot[:, lo:hi], bank, bad, sink))
@@ -609,23 +736,44 @@ class Decoder:
 class Journal:
     """Unified contiguous KV rings + compressed banks + undo log shared with device epilogue."""
 
-    def __init__(self, model: Decoder):
+    def __init__(self, model: Decoder, *, kv_fp8: bool = False):
         cap = model.c.max_seq_len
         self.cap = cap
+        self.kv_fp8 = bool(kv_fp8)
         attn_list = [l.attn for l in model.layers]
-        self.rings = attn_list[0].ring.new_zeros(40, 1, 128, 512)
-        self.bank = self.rings.new_zeros((3 * (cap // 2) + cap) * 640)
-        self.log = self.bank.new_zeros(6 * (40 * 512 + 4 * 640))
+        dev = attn_list[0].ring.device
+        if self.kv_fp8:
+            self.rings = torch.zeros((40, 1, 128, 544), dtype=torch.uint8, device=dev)
+            self.bank = torch.zeros(((3 * (cap // 2) + cap) * 800,), dtype=torch.uint8, device=dev)
+            self.log = torch.zeros((6 * (40 * 544 + 4 * 800),), dtype=torch.uint8, device=dev)
+        else:
+            self.rings = attn_list[0].ring.new_zeros(40, 1, 128, 512)
+            self.bank = self.rings.new_zeros((3 * (cap // 2) + cap) * 640)
+            self.log = self.bank.new_zeros(6 * (40 * 512 + 4 * 640))
         self.history = model.hash.table.new_zeros(3)
         self.table = model.hash.table
+        full_pad = ((max(cap, 17920) + 511) // 512) * 512
+        mx4_strides = [(full_pad // a.r) + 512 for a in attn_list if a.produce]
+        self.keys_mx4 = torch.zeros(sum(mx4_strides) * 68, dtype=torch.uint8, device=dev)
         offset = 0
+        off_mx4 = 0
         for a, ring in zip(attn_list, self.rings.unbind()):
+            a.kv_fp8 = self.kv_fp8
             a.ring = ring
             if a.produce:
                 n = cap // a.r
-                a.kv = self.bank[offset : offset + n * 512].view(1, n, 512)
-                a.keys = self.bank[offset + n * 512 : offset + n * 640].view(1, n, 128)
-                offset += n * 640
+                if self.kv_fp8:
+                    a.kv = self.bank[offset : offset + n * 544].view(1, n, 544)
+                    a.keys = self.bank[offset + n * 544 : offset + n * 800].view(torch.bfloat16).view(1, n, 128)
+                    offset += n * 800
+                else:
+                    a.kv = self.bank[offset : offset + n * 512].view(1, n, 512)
+                    a.keys = self.bank[offset + n * 512 : offset + n * 640].view(1, n, 128)
+                    offset += n * 640
+                stride = (full_pad // a.r) + 512
+                a.keys_mx4_stride = stride
+                a.keys_mx4 = self.keys_mx4[off_mx4 : off_mx4 + stride * 68]
+                off_mx4 += stride * 68
 
 
 class DraftStage:
@@ -837,7 +985,7 @@ class TPOTEngine:
             print(f"[TPOT41] Loading DeepSeek-V4.1 weights from {root} ...", flush=True)
         ckpt = Checkpoint(root, self.cfg, self.rank, self.world, self.device)
         self.model = Decoder(self.cfg, ckpt, self.tokenizer)
-        self.journal = Journal(self.model)
+        self.journal = Journal(self.model, kv_fp8=bool(self.reducer.build_config.get("kv_fp8", 0)))
         self.draft = DSpark(self.model, ckpt)
         ckpt.close_mmaps()
 
@@ -862,13 +1010,18 @@ class TPOTEngine:
         )
         self._draft_l0_lut: torch.Tensor | None = None
         self._target_l0_lut: torch.Tensor | None = None
-        if self._use_draft_l0_lut or self._use_target_l0_lut:
+        self._local_embed = os.environ.get("TPOT41_LOCAL_EMBED", "0") == "1"
+        self.model.embed_full = None
+        if self._use_draft_l0_lut or self._use_target_l0_lut or self._local_embed:
             embed_full = _gather_full_embed(self.model.embed, self.world)
             if self._use_draft_l0_lut:
                 self._draft_l0_lut = build_draft_l0_lut(embed_full, self.draft.stages[0])
             if self._use_target_l0_lut:
                 self._target_l0_lut = build_target_l0_lut(embed_full, self.model.layers[0])
-            del embed_full
+            if self._local_embed:
+                self.model.embed_full = embed_full
+            else:
+                del embed_full
         self.normal_attn = NormalAttn(self.model.layers, self.reducer)
         self.indexed_attn = IndexedAttn(self.model.layers, self.reducer)
         self.draft_attn = DraftAttn(self.draft.stages, self.reducer)
@@ -942,6 +1095,34 @@ class TPOTEngine:
         )
         self._fuse_draft_tail_input = (
             os.environ.get("TPOT41_FUSE_DRAFT_TAIL_INPUT", "1" if _fuse_pairs else "0") == "1"
+        )
+        # Wave-63A 4 -> 2 Persistent Fusion (SuperKernel A = Draft 3L + PairA, SuperKernel B = Target 40L + PairB)
+        _fuse_4_to_2 = os.environ.get("TPOT41_FUSE_4_TO_2", "1") == "1"
+        self._fuse_super_a = (
+            os.environ.get("TPOT41_FUSE_SUPER_A", "1" if _fuse_4_to_2 else "0") == "1"
+            and self._fuse_je_draft_chain
+            and self._use_draft_l0_lut
+            and self._fuse_draft_tail_input
+            and self.fused_draft_layer is not None
+            and self.fused_draft_layer.bf16_wire
+            and self.spec_ops.draft_markov_topk == 0
+        )
+        self.super_draft_pair_a = (
+            SuperDraftPairA(self.fused_draft_layer, self.spec_ops)
+            if self._fuse_super_a
+            else None
+        )
+        self._fuse_super_b = (
+            os.environ.get("TPOT41_FUSE_SUPER_B", "1" if _fuse_4_to_2 else "0") == "1"
+            and self._fuse_target_40l
+            and self._fuse_verifier_seed
+            and self.fused_target_40l is not None
+            and not self.fused_target_40l.bf16_wire
+        )
+        self.super_target_pair_b = (
+            SuperTargetPairB(self.fused_target_40l, self.spec_ops)
+            if self._fuse_super_b
+            else None
         )
         self._recv_pairs_1 = torch.empty((WORLD, 2), dtype=torch.float32, device=self.device)
 
@@ -1036,6 +1217,7 @@ class TPOTEngine:
                 self.model.shared["latent"] = a.kv[:1, :w]
                 if a.need_index:
                     self.model.shared["keys"] = a.keys[:1, :w]
+                    self.model.shared["keys_mx4"] = a.keys_mx4
 
     def _seed_graph_state(self, pos: int, anchor: torch.Tensor) -> None:
         self.g_token.copy_(anchor)
@@ -1049,12 +1231,12 @@ class TPOTEngine:
     def _graph_step_body(self, pkt_slot: int = 0) -> None:
         dpre = self.g_draft_pre
         dpending = None
-        if self._fuse_je_draft_chain:
-            assert self.fused_draft_layer is not None
-            # 1. 4-Kernel Fusion: Fused journal backup + RoPE slice + TP8 ShardedEmbed + 3-stage Draft chain
-            dh, d_ffn, dpre, dpost, dcomb = self.fused_draft_layer.run_je_chain(
+        if self._fuse_super_a and self.super_draft_pair_a is not None:
+            # Wave-63A SuperKernel A: Fused Draft 3L (JE + L0LUT) + PairA (DraftTail + InputEngram) in 1 kernel!
+            draft_embed = self.model.embed_full if self.model.embed_full is not None else self.model.embed
+            projections, h, pre = self.super_draft_pair_a(
                 self.g_draft_ids,
-                self.model.embed,
+                draft_embed,
                 self.journal,
                 self.model.hash.history,
                 self.g_cursor,
@@ -1062,62 +1244,115 @@ class TPOTEngine:
                 self.g_window,
                 self.g_draft_h,
                 dpre,
+                self.draft,
+                self.input_engram,
+                self.g_token,
+                self.g_proposed,
+                self.g_block,
                 T=int(self.g_dummy.size(1)),
                 start_pos=self.start_pos,
                 stop=self.stop_pos,
                 repeat=4,
             )
-            dpending = (d_ffn, dpost, dcomb)
         else:
-            # 1. Fused journal backup + 5-row Draft RoPE slice + owner-routed DSpark ShardedEmbed
-            dh = self.comm_ops.journal_and_sharded_embed(
-                self.g_draft_ids,
-                self.model.embed,
-                self.journal,
-                self.model.hash.history,
-                self.g_cursor,
-                self.draft.table,
-                self.g_window,
-                T=int(self.g_dummy.size(1)),
-                start_pos=self.start_pos,
-                stop=self.stop_pos,
-                repeat=4,
-                out=self.g_draft_h,
-            )
-            if self._fuse_draft_chain:
+            if self._fuse_je_draft_chain:
                 assert self.fused_draft_layer is not None
-                dh, d_ffn, dpre, dpost, dcomb = self.fused_draft_layer.run_chain(
-                    dh, dpre, self.g_window, pending=None
+                # 1. 4-Kernel Fusion: Fused journal backup + RoPE slice + Local/Sharded Embed + 3-stage Draft chain
+                draft_embed = self.model.embed_full if self.model.embed_full is not None else self.model.embed
+                dh, d_ffn, dpre, dpost, dcomb = self.fused_draft_layer.run_je_chain(
+                    self.g_draft_ids,
+                    draft_embed,
+                    self.journal,
+                    self.model.hash.history,
+                    self.g_cursor,
+                    self.draft.table,
+                    self.g_window,
+                    self.g_draft_h,
+                    dpre,
+                    T=int(self.g_dummy.size(1)),
+                    start_pos=self.start_pos,
+                    stop=self.stop_pos,
+                    repeat=4,
                 )
                 dpending = (d_ffn, dpost, dcomb)
             else:
-                for s_idx in range(3):
-                    if self._fuse_draft_layer:
-                        assert self.fused_draft_layer is not None
-                        dh, d_ffn, dpre, dpost, dcomb = self.fused_draft_layer(
-                            s_idx, dh, dpre, self.g_window, pending=dpending
-                        )
-                    else:
-                        dh, d_attn, dpre, dpost, dcomb = self.draft_attn.forward_hc(
-                            s_idx, dh, dpre, self.g_window, pending=dpending
-                        )
-                        dh, d_ffn, dpre, dpost, dcomb = self.draft_moe(s_idx, dh, d_attn, dpost, dcomb, dpre)
+                # 1. Fused journal backup + 5-row Draft RoPE slice + owner-routed DSpark ShardedEmbed
+                dh = self.comm_ops.journal_and_sharded_embed(
+                    self.g_draft_ids,
+                    self.model.embed,
+                    self.journal,
+                    self.model.hash.history,
+                    self.g_cursor,
+                    self.draft.table,
+                    self.g_window,
+                    T=int(self.g_dummy.size(1)),
+                    start_pos=self.start_pos,
+                    stop=self.stop_pos,
+                    repeat=4,
+                    out=self.g_draft_h,
+                )
+                if self._fuse_draft_chain:
+                    assert self.fused_draft_layer is not None
+                    dh, d_ffn, dpre, dpost, dcomb = self.fused_draft_layer.run_chain(
+                        dh, dpre, self.g_window, pending=None
+                    )
                     dpending = (d_ffn, dpost, dcomb)
-        if self._fuse_draft_tail_input:
-            projections, h, pre = self.spec_ops.fused_draft_tail_input(
-                self.draft, self.input_engram, dh, dpending[0], dpending[1], dpending[2], dpre,
-                self.g_token, self.g_proposed, self.g_block,
-            )
-        else:
-            self.spec_ops.draft_tail(
-                self.draft, dh, dpending[0], dpending[1], dpending[2], dpre,
-                self.g_token, self.g_proposed, self.g_block,
-            )
+                else:
+                    for s_idx in range(3):
+                        if self._fuse_draft_layer:
+                            assert self.fused_draft_layer is not None
+                            dh, d_ffn, dpre, dpost, dcomb = self.fused_draft_layer(
+                                s_idx, dh, dpre, self.g_window, pending=dpending
+                            )
+                        else:
+                            dh, d_attn, dpre, dpost, dcomb = self.draft_attn.forward_hc(
+                                s_idx, dh, dpre, self.g_window, pending=dpending
+                            )
+                            dh, d_ffn, dpre, dpost, dcomb = self.draft_moe(s_idx, dh, d_attn, dpost, dcomb, dpre)
+                        dpending = (d_ffn, dpost, dcomb)
+            if self._fuse_draft_tail_input:
+                projections, h, pre = self.spec_ops.fused_draft_tail_input(
+                    self.draft, self.input_engram, dh, dpending[0], dpending[1], dpending[2], dpre,
+                    self.g_token, self.g_proposed, self.g_block,
+                )
+            else:
+                self.spec_ops.draft_tail(
+                    self.draft, dh, dpending[0], dpending[1], dpending[2], dpre,
+                    self.g_token, self.g_proposed, self.g_block,
+                )
 
-            # 2. Target 40-Layer Speculative Verification (T=6)
-            projections, h, pre = self.input_engram(self.g_block)
+                # 2. Target 40-Layer Speculative Verification (T=6)
+                projections, h, pre = self.input_engram(self.g_block)
         pending = None
         pair_inputs: list[torch.Tensor | None] = [None, None, None]
+
+        if self._fuse_super_b and self.super_target_pair_b is not None:
+            # Wave-63A SuperKernel B: Fused Target 40L (comm_prod) + PairB (Verifier + Seed) in 1 kernel!
+            self.super_target_pair_b(
+                h,
+                pre,
+                self.start_pos,
+                self.g_cursor,
+                tap=self.g_tap,
+                engram_kvs=projections,
+                tails=self.g_tails,
+                l0_ids=self.g_block,
+                model=self.model,
+                draft=self.draft,
+                journal=self.journal,
+                block=self.g_block,
+                target_buf=self.g_target_ring[pkt_slot],
+                keep=self.g_keep_ring[pkt_slot],
+                accepted=self.g_accepted_ring[pkt_slot],
+                token=self.g_token,
+                words=self.g_words,
+                history=self.model.hash.history,
+                seed_hidden=self.g_tap.view(1, 6, 3 * 5120),
+                start_pos=self.start_pos,
+                stop=self.stop_pos,
+                prev_cursor_out=self.g_prev_cursor_ring[pkt_slot],
+            )
+            return
 
         if self._fuse_target_40l:
             assert self.fused_target_40l is not None
@@ -1309,22 +1544,30 @@ class TPOTEngine:
         for lid in (2, 8, 14, 20):
             a = self.model.layers[lid].attn
             lo, hi = BASE_POS // a.r, (BASE_POS + 8) // a.r
-            saved_banks.append((a, lo, hi, a.kv[:, lo:hi].clone(), a.keys[:, lo:hi].clone()))
+            s_lo, s_hi = a.keys_mx4_stride * 64 + (lo >> 4) * 64, a.keys_mx4_stride * 64 + (((hi - 1) >> 4) + 1) * 64
+            saved_banks.append((
+                a, lo, hi, s_lo, s_hi,
+                a.kv[:, lo:hi].clone(), a.keys[:, lo:hi].clone(),
+                a.keys_mx4[lo * 64 : hi * 64].clone(), a.keys_mx4[s_lo:s_hi].clone(),
+            ))
 
         def reset_after_trial():
             self._restore_base_1024()
-            for a, lo, hi, kv_s, key_s in saved_banks:
+            for a, lo, hi, s_lo, s_hi, kv_s, key_s, mx4_fp4_s, mx4_s_s in saved_banks:
                 a.kv[:, lo:hi].copy_(kv_s)
                 a.keys[:, lo:hi].copy_(key_s)
+                a.keys_mx4[lo * 64 : hi * 64].copy_(mx4_fp4_s)
+                a.keys_mx4[s_lo:s_hi].copy_(mx4_s_s)
 
-        # 1. Eager warmup on self.stream
-        self._restore_base_1024()
-        self._seed_graph_state(BASE_POS, self.base_anchor)
-        self._graph_step_body(pkt_slot=0)
-        self.stream.synchronize()
-        dist.barrier()
-        torch.npu.synchronize()
-        reset_after_trial()
+        # 1. Eager warmup on self.stream (both ping-pong pkt_slots so descriptor caches populate before capture)
+        for slot in range(2):
+            self._restore_base_1024()
+            self._seed_graph_state(BASE_POS, self.base_anchor)
+            self._graph_step_body(pkt_slot=slot)
+            self.stream.synchronize()
+            dist.barrier()
+            torch.npu.synchronize()
+            reset_after_trial()
 
         # 2. Capture 2 alternating NPUGraphs writing g_out_pkt_ring[0] and g_out_pkt_ring[1]
         self.npu_graphs = [torch.npu.NPUGraph(), torch.npu.NPUGraph()]

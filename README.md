@@ -5,14 +5,18 @@
   </picture>
 </p>
 
-**面向单机八卡昇腾 Ascend 950DT（`dav-3510`）的 DeepSeek-V4.1 单流投机推理引擎 —— 单步 3 层 `DSpark` 草稿 + 40 层主干验证极限融合为 `4` 个原生大核（`0` 独立 HCCL 算子），支持 `bisheng` 与内置 `3rdparty/acc-a5` 双编译后端。**
+**面向单机八卡昇腾 Ascend 950DT（`dav-3510`）的 DeepSeek-V4.1 单流投机推理引擎 —— 单步 3 层 `DSpark` 草稿 + 40 层主干验证 + 首尾全词表/Engram 极限融合为 `2` 个常驻超级大核（`0` 独立 HCCL 算子），支持 `bisheng` 与内置 `3rdparty/acc-a5` 双编译后端。**
 
-| 场景 (Prefill / Decode) | 负载类型 | 编译后端 | TPOT (单流吞吐) | 纯图 P50 (Min) / 单步 P50 | 投机步长 (每步提交 `τ`) |
+| 场景 (Prefill / Decode) | 负载类型 | 编译后端 | TPOT (单流吞吐) | 纯图 P50 (Min) | 投机步长 (每步提交 `τ`) |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| **16K / 1K** (`16,384` / `1,000` tok) | 高接受率 / 代码重构 | **`bisheng`** | **`0.561 ms`** (`1,783 tok/s`) | `3.078 ms` (`2.997 ms`) / `3.106 ms` | `K = 5` → `T = 6` (**`τ = 5.56`**, `91.2%`) |
-| **16K / 1K** (`16,384` / `1,000` tok) | 高接受率 / 代码重构 | **`acc-a5`** | **`0.560 ms`** (`1,787 tok/s`) | `3.070 ms` (`2.996 ms`) / `3.101 ms` | `K = 5` → `T = 6` (**`τ = 5.56`**, `91.2%`) |
-| **16K / 1K** (`16,384` / `1,000` tok) | 常规开放式生成 | **`bisheng`** | **`0.791 ms`** (`1,263 tok/s`) | `3.099 ms` (`3.018 ms`) / `3.057 ms` | `K = 5` → `T = 6` (**`τ = 3.86`**, `57.3%`) |
-| **16K / 1K** (`16,384` / `1,000` tok) | 常规开放式生成 | **`acc-a5`** | **`0.790 ms`** (`1,266 tok/s`) | `3.096 ms` (`3.020 ms`) / `3.049 ms` | `K = 5` → `T = 6` (**`τ = 3.86`**, `57.3%`) |
+| **16K / 1K** (`16,384` / `1,000` tok) | 高接受率 / 代码重构 | **`acc-a5`** | **`0.467 ms`** (`2,143 tok/s`) | **`2.588 ms`** (`2.511 ms`) | `K = 5` → `T = 6` (**`τ = 5.62`**, `92.5%`) |
+| **16K / 1K** (`16,384` / `1,000` tok) | 高接受率 / 代码重构 | **`bisheng`** | **`0.469 ms`** (`2,133 tok/s`) | **`2.597 ms`** (`2.518 ms`) | `K = 5` → `T = 6` (**`τ = 5.62`**, `92.5%`) |
+| **16K / 1K** (`16,384` / `1,000` tok) | 常规开放式生成 | **`acc-a5`** | **`0.618 ms`** (`1,617 tok/s`) | **`2.564 ms`** (`2.466 ms`) | `K = 5` → `T = 6` (**`τ = 4.13`**, `62.7%`) |
+| **16K / 1K** (`16,384` / `1,000` tok) | 常规开放式生成 | **`bisheng`** | **`0.621 ms`** (`1,611 tok/s`) | **`2.568 ms`** (`2.474 ms`) | `K = 5` → `T = 6` (**`τ = 4.13`**, `62.7%`) |
+| **128K / 1K** (`131,072` / `1,000` tok) | 常规开放式生成 | **`acc-a5`** | **`0.956 ms`** (`1,047 tok/s`) | **`2.590 ms`** (`2.518 ms`) | `K = 5` → `T = 6` (**`τ = 2.74`**, `34.9%`) |
+| **128K / 1K** (`131,072` / `1,000` tok) | 常规开放式生成 | **`bisheng`** | **`0.961 ms`** (`1,041 tok/s`) | **`2.610 ms`** (`2.534 ms`) | `K = 5` → `T = 6` (**`τ = 2.74`**, `34.9%`) |
+
+*(注：以上数据均在默认配置、单机 8× Ascend 950DT 锁频 `1650 MHz` 零降频、`GSM8K 30/30`、`acc-a5 == bisheng` 全场景 bit-exact 下实测；单卡显存占用 `70.35 GiB`，`16K → 128K`（8× 上下文）纯图 P50 仅增 `+26.2 µs`（+1.0%）。更多精度与性能预设见下方编译期开关章节。)*
 
 <p align="center">
   <img src="assets/showcase.gif" alt="TPOT41 实时吐词速度录屏演示" width="100%">
@@ -22,9 +26,47 @@
 
 ## 核心特性
 
-- **常驻 `4`-Kernel `NPUGraph`（`0` 独立 HCCL 算子）**：将日志/嵌入与 3 层 `DSpark` 草稿链（`fused_draft_layer.asc`）、40 层主干（`fused_target_40l.asc`）、以及跨首尾融合对（`fused_bookend_pairs.asc`）融合为 4 个原生 Ascend C 大核，配合双图乒乓无拷贝输出、计算重叠 `1-RTT` `UB_MEM` 直通通信与对称 `288` 通道 Pure TP8 MX4Direct MoE。
-- **双编译后端切换（`bisheng` / `3rdparty/acc-a5`）**：通过 `TPOT41_BACKEND=bisheng|acc-a5` 运行时切换，配套双后端算子级最优编译配置（`csrc/bisheng_profiles.json` 与 `csrc/acc_a5_profiles.json`）。
-- **PD 一体、全精度对齐与 `512K` 预留 KV Cache**：默认开启全词表精确 BF16 LM Head、原生 MXFP8 Shared MLP、精确 BF16/FP32 Indexed Compressor、FP32 mHC 与 FP32-Wire AllReduce，Prefill 与 Decode 原地共享权重，启动预留 `524,288` tokens KV Cache（单卡总显存 `71.0 / 91.8 GiB`）。
+- **常驻 `2`-Kernel 超级大核 `NPUGraph`（`0` 独立 HCCL 算子）**：将单步投机推理压至 `SuperKernel A`（`super_draft_pair_a.asc`: Draft 3L + PairA）与 `SuperKernel B`（`super_target_pair_b.asc`: Target 40L + PairB）2 个原生 Ascend C 超级大核（保留 4-Kernel 参考路径），配合 `noinline, cold` 冷段外提 + 双核 `asc_icache_preload`（`.ascend.meta` TLV 7）。
+- **极致片上直通 + 跨阶段子波重叠 + 长上下文零 Skew**：
+  - 全链路打通 `L0C→UB`（含 NormalAttn / IndexedAttn 8L `W_A` / Draft 3L）、`UB→L1`、2-Way L2-Bank 激活副本与 Per-Token FP8 `544 B/tok` KV Cache（原生 `E4M3×E4M3` Cube，省 45% KV 显存）；
+  - `Cut 2B` 子波重叠（Attn `WoB Wave-0` 未归一化半块直接提前启动线性 Split-K `MoE Gate + ShUp`，覆盖 40L Target + 3L Draft）；
+  - 原生 MXFP4 `68 B/row` Indexer + 混合 `V1d (≤18K)` / `V2c (>18K..160K)` 对称 `S/8` 哨兵直推（每 AIV 私有 32B 自增槽消除竞态），彻底压平 128K 跨卡长尾 Skew；
+  - 80 次 Sentinel AR 关键路径彻底解耦（去本地多余 `DSB_DDR`、将 40L `19.2 MiB` `0xFFFF` 复位延后藏入 `MoE W13`、`expand_and_ss` 藏入 7 路远端 PUSH）。
+- **双编译后端切换（`bisheng` / `3rdparty/acc-a5`）**：通过 `TPOT41_BACKEND=bisheng|acc-a5` 运行时切换，内置 9 子库模块化 `acc-a5` 原生编译器（`96/96` ELF `0 <unknown>`、`53/53 ctest PASS`、`0` `-Wall` 警告），在 `tpot41` 全部 `16K/128K` 场景全面反超 `bisheng`（`-4.2 ~ -19.4 µs`）且严格 bit-exact。
+- **编译期精度/性能可配 + 运行时自动对齐**：默认配置（`K=3` `0x00111320`）兼顾极速与 GSM8K `30/30` 满分，支持 `--strict-exact` 一键切回全精度 bit-exact 零损模式；`libmoe.so` 导出 `v41_build_config()` 由 `engine/` 启动自动读取对齐权重与 KV 格式。
+
+---
+
+## 编译期精度与性能开关（`csrc/v41_config.h`）
+
+所有编译期开关集中定义于唯一真源头文件 `csrc/v41_config.h`，可通过 **编译命令行参数 > 环境变量 > 头文件默认值** 三种方式配置（`csrc/build.sh` 与 `csrc/build_acc_a5.py` 双后端完全统一）：
+
+| 编译宏 | 默认值 | `--strict-exact` | DeepInfer 等效值 | 说明 |
+| :--- | :---: | :---: | :---: | :--- |
+| **`V41_STRICT_EXACT`** | `0` | `1` | `—` | 总预设宏：`1` 时锁定所有未覆写开关为严格零损值 |
+| **`V41_MOE_AR_WIRE`** | **`2`** | `0` | `1` *(combine BF16)* | MoE 通信格式：`2` MXFP8 (`32 KiB`) / `1` BF16 (`60 KiB`) / `0` FP32 (`120 KiB`) |
+| **`V41_TARGET_MX4_K`** | **`3`** | `5` | `5` *(FP8×FP4)* | Target MoE 激活分解项数：`5` 无损 / `3` 默认 / `2` 单 fractal / `1` 原生 A4W4 |
+| **`V41_LM_HEAD_PREC`** | **`1`** | `0` | `0` *(BF16)* | Target LM Head 精度：`1` MXFP8 (`85 MB/卡`) / `0` BF16 (`165 MB/卡`) |
+| **`V41_KV_FP8`** | **`1`** | `0` | `1` *(FP8 `528B` / FP4 `288B`)* | Target KV Cache 与 Attention：`1` Per-Token FP8 (`544 B/tok`) / `0` BF16 (`1024 B/tok`) |
+| **`V41_CUT2B_WOB_OVERLAP`** | **`1`** | `0` | `0` | `1` 开启 `Attn WoB Wave-0` 与 `MoE Gate+ShUp` 跨阶段重叠 / `0` 串行 |
+| **`V41_CUT2A1_W2_DUAL`** | **`0`** | `0` | `0` | `1` 开启 `0-ULP` W2 双波列切分（需 `K>=3 && AR>=1`） / `0` 关闭 |
+
+```bash
+# 1. 默认编译（K=3 性能最优 0x00111320：AR=2, K=3, LM=1, KV_FP8=1, CUT2B=1）
+bash csrc/build.sh --backend bisheng
+bash csrc/build.sh --backend acc-a5
+
+# 2. 一键严格 bit-exact 零损编译（0x00000501：AR=0, K=5, LM=0, KV_FP8=0, CUT2B=0）
+bash csrc/build.sh --backend bisheng --strict-exact
+bash csrc/build.sh --backend acc-a5 --strict-exact
+
+# 3. 极限性能档（K=1 原生 A4W4，16K 纯图 P50 2.527 ms / Min 2.438 ms，GSM8K 30/30）
+bash csrc/build.sh --backend acc-a5 -DV41_TARGET_MX4_K=1
+
+# 4. 环境变量方式（等价，CLI 优先级高于环境变量）
+V41_STRICT_EXACT=1 bash csrc/build.sh --backend acc-a5
+V41_TARGET_MX4_K=2 bash csrc/build.sh --backend bisheng
+```
 
 ---
 
@@ -36,7 +78,7 @@
 # 默认 bisheng 后端拉起服务
 python3 start.py --port 18888 --model /path/to/DeepSeek-V4.1
 
-# 可选：切换内置 acc-a5 编译后端（git submodule）
+# 可选：切换内置 acc-a5 编译后端（git submodule，全场景反超 bisheng）
 git submodule update --init --recursive
 python3 csrc/build_acc_a5.py --build-compiler -j 8
 TPOT41_BACKEND=acc-a5 python3 start.py --port 18888 --model /path/to/DeepSeek-V4.1
@@ -68,7 +110,7 @@ nc 127.0.0.1 18888
 ```text
 tpot41/
 ├── start.py              # CLI 入口、八卡拉起与 netcat 流式服务
-├── 3rdparty/acc-a5/      # 内置 Ascend A5 原生编译器后端（git submodule）
-├── engine/               # 主干推理、权重加载、UB_MEM 通信与后端选择
-└── csrc/                 # 原生 Ascend C 4-kernel 大核、build.sh 与 build_acc_a5.py
+├── 3rdparty/acc-a5/      # 内置 Ascend A5 原生编译器后端（模块化 9 子库，git submodule）
+├── engine/               # 主干推理、权重加载、UB_MEM 通信、build_config 自动对齐与后端选择
+└── csrc/                 # 原生 Ascend C 2-kernel 超级大核 / 4-kernel 参考路径、v41_config.h、build.sh 与 build_acc_a5.py
 ```

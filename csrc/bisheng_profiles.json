@@ -12,6 +12,14 @@
     "fused_bookend_pairs": {
       "opt_flags": ["-O2"],
       "rationale": "-O2 is Pareto-optimal for Pair A + Pair B (-O3 regresses Pair A by +0.98 us; -fno-unroll-loops regresses Pair B by +1.75 us)."
+    },
+    "super_draft_pair_a": {
+      "opt_flags": ["-O3", "-fno-builtin"],
+      "rationale": "Wave-63A SuperKernel A (Draft 3L + PairA): -O3 with -fno-builtin avoids device memset libcall on struct zero-init."
+    },
+    "super_target_pair_b": {
+      "opt_flags": ["-O3", "-fno-unroll-loops"],
+      "rationale": "Wave-63A SuperKernel B (Target 40L + cold PairB): matches fused_target_40l L1I-optimal profile."
     }
   }
 }

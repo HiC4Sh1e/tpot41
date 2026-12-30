@@ -23,6 +23,54 @@ def _fn(lib, name: str, *types, restype=ct.c_int):
     return fn
 
 
+# Default strict-exact config word when loading a legacy libmoe.so without v41_build_config():
+# strict_exact=1, moe_ar_wire=0, target_mx4_k=5, lm_head_prec=0, kv_fp8=0
+_LEGACY_STRICT_CONFIG_WORD = 0x00000501
+
+
+def decode_v41_build_config(word: int) -> dict[str, int]:
+    """Decode bit-packed V41_BUILD_CONFIG_WORD from csrc/v41_config.h."""
+    return {
+        "strict_exact": (word >> 0) & 0xF,
+        "moe_ar_wire": (word >> 4) & 0xF,
+        "target_mx4_k": (word >> 8) & 0xF,
+        "lm_head_prec": (word >> 12) & 0xF,
+        "kv_fp8": (word >> 16) & 0xF,
+        "cut2b_wob_overlap": (word >> 20) & 0xF,
+        "cut2a1_w2_dual": (word >> 24) & 0xF,
+    }
+
+
+def format_v41_build_config(word: int) -> str:
+    """Format decoded V41_BUILD_CONFIG_WORD for startup logging."""
+    cfg = decode_v41_build_config(word)
+    wire_str = {2: "MXFP8-PUSH", 1: "BF16-PUSH", 0: "FP32-PULL64"}.get(cfg["moe_ar_wire"], f"UNKNOWN({cfg['moe_ar_wire']})")
+    lm_str = "MXFP8" if cfg["lm_head_prec"] == 1 else "BF16"
+    kv_str = "FP8-544B" if cfg["kv_fp8"] == 1 else "BF16"
+    return (
+        f"Build config (0x{word:08x}): "
+        f"strict_exact={cfg['strict_exact']}, "
+        f"moe_ar_wire={cfg['moe_ar_wire']}({wire_str}), "
+        f"target_mx4_k={cfg['target_mx4_k']}, "
+        f"lm_head_prec={cfg['lm_head_prec']}({lm_str}), "
+        f"kv_fp8={cfg['kv_fp8']}({kv_str}), "
+        f"cut2b={cfg['cut2b_wob_overlap']}, "
+        f"cut2a1={cfg['cut2a1_w2_dual']}"
+    )
+
+
+def query_v41_build_config(lib_path: str | Path | None = None) -> tuple[int, dict[str, int]]:
+    """Query V41_BUILD_CONFIG_WORD directly from libmoe.so without initializing HCCL."""
+    path = get_lib_path("libmoe.so", lib_path)
+    lib = ct.CDLL(str(path))
+    if hasattr(lib, "v41_build_config"):
+        fn = _fn(lib, "v41_build_config", restype=ct.c_uint32)
+        word = int(fn())
+    else:
+        word = _LEGACY_STRICT_CONFIG_WORD
+    return word, decode_v41_build_config(word)
+
+
 class DirectReduce:
     """Private 8-rank HCCL UB_MEM window domain backed by libmoe.so."""
 
@@ -47,6 +95,15 @@ class DirectReduce:
         self._close = _fn(self._lib, "v41_close")
         self._probe = _fn(self._lib, "v41_check") if hasattr(self._lib, "v41_check") else None
         self._windows_fn = _fn(self._lib, "v41_windows", ct.POINTER(_PTR), ct.POINTER(ct.c_uint32))
+        if hasattr(self._lib, "v41_build_config"):
+            self._build_config_fn = _fn(self._lib, "v41_build_config", restype=ct.c_uint32)
+            self.build_config_word = int(self._build_config_fn())
+        else:
+            self._build_config_fn = None
+            self.build_config_word = _LEGACY_STRICT_CONFIG_WORD
+        self.build_config = decode_v41_build_config(self.build_config_word)
+        if self.rank == 0:
+            print(f"[TPOT41] {format_v41_build_config(self.build_config_word)}", flush=True)
 
         root = torch.zeros(_ROOT_BYTES + len(digest), dtype=torch.uint8, device="cpu")
         if self.rank == 0:
