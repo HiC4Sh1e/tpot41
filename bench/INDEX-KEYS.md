@@ -25,6 +25,20 @@ python3 start.py --model /path/to/model --max-seq-len 526848
 
 `TPOT41_INDEX_KEYS=off TPOT41_INDEX_HISTORY=off` 是同分支本地对照。HybridInfer 的 `optimized=False` 也会关闭这些索引实验。未修改的主干对照需单独进程和独立源树，见 [HybridInfer 复测报告](https://github.com/HiC4Sh1e/HybridInfer/blob/main/benchmarks/DS41-MAIN29.md)。
 
+## 候选工作区与预填
+
+[候选键工作区](../engine/ops_fused.py)按 [ABI 301/311 的两行布局](../csrc/candidate_keys.h)申请。L20 每行最多保留 2048 块，64 条带每条至多补 7 块，共不超过 4544 块。设备布局取 4608 块，每块含 8 条 BF16[128] 记录。块表和六个绝对行号的掩码位于前 2 MiB，后接 9 MiB 的键区。每个正式目标图的工作区从 29 MiB 减至 11 MiB。诊断图保留原时钟和分数快照地址，关闭候选和历史分片时无需该工作区。两个交替输出槽共用同一目标对象。
+
+[候选预填](../engine/candidate_prefill.py)保持显式开关。单请求 128 token 的预填块，物理宽度至少 65536 且按 8 对齐，在 L24、L28、L32、L36 复用 L20 选出的逻辑块。打分分块按候选数计算，32 个头、2048 块、每块 8 条记录时用 16 行，点积不超过 8388608 个元素。按原始宽度回填后再做因果掩码和 TopK。较大的临时键张量会影响预填峰值，不能把正式工作区的节省直接记作预填峰值下降。
+
+同时使用候选预填和默认门槛的解码 Gather，需在所有 rank 启动前显式设置这三项。
+
+```bash
+export TPOT41_INDEX_PREFILL=1 TPOT41_INDEX_KEYS=shared TPOT41_INDEX_MIN_POS=132096
+```
+
+单独设置 `TPOT41_INDEX_PREFILL=1` 会退出自动解码配置。恢复默认时同时取消这三个变量并重启。精度和性能证据见 [HybridInfer 的候选键对照](https://github.com/HiC4Sh1e/HybridInfer/blob/main/benchmarks/DS41-KEYS30.md)。
+
 ## 设备证据
 
 同一进程每档每组预热 1 次，正式请求 8 次，正反序交替。每次固定生成 1024 个 token，表内为 ms/token。组内增量以 Gather 版本为基准。6K、16K 两项均未进入算子路径。64K 试验降低了 Gather 门槛，历史分片从 128K 试起。

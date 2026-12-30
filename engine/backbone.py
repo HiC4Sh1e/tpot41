@@ -15,7 +15,7 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from tokenizers import Regex, Tokenizer, models, normalizers as norm
 
-from .candidate_prefill import candidate_scores
+from .candidate_prefill import candidate_rows, candidate_scores
 from .checkpoint import Checkpoint, load_config
 from .comm import CommOps, DirectReduce, WORLD
 from .ops_attn import DraftAttn, IndexedAttn, NormalAttn
@@ -473,6 +473,9 @@ class Attention:
         sparse = (getattr(self, "candidate_prefill", False) and b == 1 and t == 128
                   and use_blocks and self.r == 1 and self.layer in (24, 28, 32, 36)
                   and width >= 65536 and block == 8 and width % block == 0 and rows <= 16)
+        if sparse:
+            # Only the final score plane and causal mask still use the full width.
+            rows = candidate_rows(h, self.shared["candidate_blocks"].size(-1), block)
         for lo in range(0, t, rows):
             hi = min(t, lo + rows)
             visible = limits[:, lo:hi]

@@ -1,10 +1,12 @@
 """CPU differential checks for T6 C1 block packing, remapping and B1 prefill."""
 import unittest
+from pathlib import Path
 
 import numpy as np
 import torch
 
-from engine.candidate_prefill import candidate_scores
+from engine.candidate_prefill import candidate_rows, candidate_scores
+from engine.ops_fused import candidate_workspace_bytes
 
 
 def compact(allowed):
@@ -86,17 +88,37 @@ class CandidateTests(unittest.TestCase):
                     got=choose(np.where(live,score[logical[:seen]],-1),logical[:seen])
                     np.testing.assert_array_equal(got,choose(score[expected],expected))
 
+    def test_two_row_workspace_bounds(self):
+        # ABI 301/311 use six absolute mask strides but pack only two rows.
+        header = (Path(__file__).parents[1] / "csrc" / "candidate_keys.h").read_text(encoding="utf8")
+        blocks = 4608
+        # Catch layout changes before combining the new library with a small allocation.
+        self.assertRegex(header, r"MaxBlocks\s*=\s*4608\s*;")
+        self.assertRegex(header, r"KeyBytes\s*=\s*2u?\s*<<\s*20\s*;")
+        self.assertLessEqual(2 * 2048 + 64 * 7, blocks)
+        self.assertLessEqual(4096 + 4 * blocks, 65536)
+        self.assertLessEqual(65536 + 6 * (527360 // 8) * 4, 2 << 20)
+        self.assertEqual(candidate_workspace_bytes(False), (2 << 20) + blocks * 8 * 128 * 2)
+        self.assertEqual(candidate_workspace_bytes(True), (29 << 20) + 8 * 6 * 527360 * 4)
+
+    def test_sparse_prefill_uses_packed_width(self):
+        self.assertEqual(candidate_rows(32, 2048, 8), 16)
+        self.assertEqual(candidate_rows(64, 2048, 8), 8)
+        self.assertEqual(candidate_rows(32, 512, 8), 16)
+
     def test_all_equal_disjoint_and_clustered(self):
         for stride in [0,2048,63]:
             a=np.zeros((6,65792),bool)
             for r in range(6):
                 a[r,r*stride:r*stride+2047]=True
                 a[r,-1]=True
-            ids,keep=compact(a)
-            valid=keep.any(0)
-            np.testing.assert_array_equal(ids[valid],np.flatnonzero(a.any(0)))
-            self.assertLessEqual(len(ids),12800)
-            self.assertEqual(ids[-1],a.shape[1]-1)
+            for lo in (0,2,4):
+                pair = a[lo:lo+2]
+                ids,keep=compact(pair)
+                valid=keep.any(0)
+                np.testing.assert_array_equal(ids[valid],np.flatnonzero(pair.any(0)))
+                self.assertLessEqual(len(ids),4608)
+                self.assertEqual(ids[-1],a.shape[1]-1)
 
     def test_restore_dense_prefill(self):
         torch.manual_seed(41)
@@ -115,6 +137,24 @@ class CandidateTests(unittest.TestCase):
             got=candidate_scores(q,keys,gain,blocks)
             self.assertTrue(torch.equal(got,ref))
             self.assertTrue(torch.equal(got.topk(512,sorted=False).indices,ref.topk(512,sorted=False).indices))
+
+    def test_sparse_prefill_tiling_keeps_causal_ties(self):
+        torch.manual_seed(42)
+        # Many tied scores, block zero and a different causal cutoff per row.
+        width, heads, dim = 4096, 32, 128
+        q = torch.randint(-1, 2, (1, 16, heads, dim)).bfloat16()
+        keys = torch.randint(-1, 2, (1, width, dim)).bfloat16()
+        gain = torch.randint(-1, 2, (1, 16, heads)).bfloat16()
+        blocks = torch.stack([torch.randperm(510)[:126] for _ in range(16)])
+        blocks = torch.cat((blocks, torch.tensor([[510, 511]]).expand(16, -1)), -1)[None]
+        tiled = candidate_scores(q, keys, gain, blocks)
+        single = torch.cat([candidate_scores(q[:, i:i+1], keys, gain[:, i:i+1], blocks[:, i:i+1])
+                            for i in range(16)], 1)
+        tail = torch.arange(width)[None] >= (width - 15 + torch.arange(16)[:, None])
+        for plane in (single, tiled):
+            plane.masked_fill_(tail, -torch.inf)
+        self.assertTrue(torch.equal(single, tiled))
+        self.assertTrue(torch.equal(single.topk(512, sorted=False).indices, tiled.topk(512, sorted=False).indices))
 
     def test_prefill_guard(self):
         with self.assertRaises(ValueError):

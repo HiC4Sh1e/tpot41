@@ -1170,6 +1170,15 @@ def _alloc_bytes_64b(payload: bytes, device: torch.device) -> torch.Tensor:
     return view
 
 
+def candidate_workspace_bytes(clock: bool) -> int:
+    """Mirror candidate_keys.h. Probe ABI 302/312 keeps absolute trace offsets."""
+    if clock:
+        return (29 << 20) + 8 * 6 * 527360 * 4
+    # ABI 301/311. Two rows of <=2048 blocks plus <=7 holes per AIV.
+    # Six absolute mask strides fit below KeyBytes. No trace or code images.
+    return (2 << 20) + 4608 * 8 * 128 * 2
+
+
 class FusedTarget40L:
     """Single-launch 40-layer persistent Target megakernel (L0..L39: 32 Normal + 8 Indexed)."""
 
@@ -1289,7 +1298,7 @@ class FusedTarget40L:
                         or state.allowed.data_ptr() != ref.allowed.data_ptr()
                         or state.keys.data_ptr() != ref.keys.data_ptr()):
                     raise ValueError("consumer does not share the L20 bank")
-            size = (29 << 20) + (8 * 6 * 527360 * 4 if candidate_clock else 0)
+            size = candidate_workspace_bytes(candidate_clock)
             self.key_ws = torch.empty(size, device=ref.keys.device, dtype=torch.uint8)
             ptr = self.key_ws.data_ptr()
 

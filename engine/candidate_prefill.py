@@ -2,6 +2,11 @@
 import torch
 
 
+def candidate_rows(heads: int, blocks: int, size: int) -> int:
+    """Tile the compact product within the same 8M-element dot budget."""
+    return max(1, min(16, (1 << 23) // (heads * blocks * size)))
+
+
 def candidate_scores(q, keys, gain, blocks, size=8):
     """q [1,T,H,D], blocks [1,T,C], unique *logical* blocks for each row.
 
