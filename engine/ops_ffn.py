@@ -89,11 +89,11 @@ def pack_shared_mxfp8(
     sbu = sc_u.reshape(18, 2, 16, steps, k64, 2).permute(0, 3, 1, 4, 2, 5).contiguous()
     shup_mx = torch.cat([bu.reshape(-1), sbu.reshape(-1)], dim=0).to(dev).contiguous()
 
-    # Zero-loss K=320 (128+128+64) trim: 51,200 B code + 1,600 B scale per AIC (0-ULP vs K=384)
+    # Zero-loss K=288 (9 kblks = 46,080 B/AIC in GM, 0-filled to K=320 in L1; -6.55 MB/step, 0-ULP!)
     w_pad = F.pad(shdown.cpu(), (0, 32))  # [5120, 320]
     raw_d, sc_d = quantize_e4m3_e8m0(w_pad)
     sc_d[:, 9:] = 127
-    bd = raw_d.reshape(32, 10, 16, 10, 32).permute(0, 3, 1, 2, 4).contiguous()
+    bd = raw_d.reshape(32, 10, 16, 10, 32).permute(0, 3, 1, 2, 4)[:, :9].contiguous()
     sbd01 = sc_d[:, :8].reshape(32, 10, 16, 2, 2, 2).permute(0, 3, 1, 4, 2, 5).reshape(32, 1280)
     sbd2 = sc_d[:, 8:].reshape(32, 10, 16, 1, 2).permute(0, 1, 3, 2, 4).reshape(32, 320)
     sbd = torch.cat([sbd01, sbd2], dim=1).contiguous()
@@ -273,15 +273,18 @@ def _redistribute_sym288_mx4direct(
         del bmp_r
         sb = torch.empty((64,), dtype=U8, device=w13_q.device)
 
-        # W2: K=288 -> zero-padded K=320, contiguous TN=80 per wave (32 blk x 2 waves x 5 kblks x 80 x 32 B = 12,800 B)
+        # W2: K=288 compact GM (0% zero padding! 23,040 B/TN160 = -10% HBM vs K=320, L1 zero-padded on-chip, 0-ULP!)
+        # Flat + Tail-ND2NZ: [4 kblks x 160 x 32 B = 20,480 B flat NZ | kblk4: 160 x 16 B = 2,560 B ND2NZ]
         u8_2, s8_2 = w2_q.view(U8), w2_s.view(U8)
-        w2q = F.pad(u8_2.view(48, D, 8, 144).permute(2, 0, 1, 3), (0, 16), value=0).contiguous()
-        db_s = w2q.view(8, 48, 32, 2, 80, 5, 32).permute(0, 1, 2, 3, 5, 4, 6).reshape(8, -1).contiguous()
-        del w2q
+        w2q_raw = u8_2.view(48, 32, 160, 8, 144).permute(3, 0, 1, 2, 4)
+        w2_lo = w2q_raw[..., :128].reshape(8, 48, 32, 160, 4, 32).permute(0, 1, 2, 4, 3, 5).reshape(8, 48, 32, 20480)
+        w2_hi = w2q_raw[..., 128:].reshape(8, 48, 32, 2560)
+        db_s = torch.cat([w2_lo, w2_hi], dim=-1).reshape(8, -1).contiguous()
+        del w2_lo, w2_hi, w2q_raw
         db_r = torch.empty_like(db_s)
         dist.all_to_all_single(db_r, db_s)
         del db_s
-        db = db_r.view(384, 32, 2, 12800)
+        db = db_r.view(384, 32, 2, 11520)
 
         w2s = F.pad(s8_2.view(48, D, 8, 9).permute(2, 0, 1, 3), (0, 1), value=127).contiguous()
         dsb_s = w2s.view(8, 48, 32, 10, 16, 5, 2).permute(0, 1, 2, 3, 5, 4, 6).reshape(8, -1).contiguous()
@@ -601,15 +604,18 @@ class DraftMoE:
             sb = torch.cat([sbm_r.reshape(-1), sbt_r.reshape(-1)], dim=0).view(spec["sb"][1])
             del sbm_r, sbt_r
 
-            # W2: K=288 -> zero-padded K=320, TN=80 (64 tiles, 5 kblks x 80 x 32 B = 12,800 B per [expert, n_tile])
+            # W2: K=288 compact GM (0% zero padding! 11,520 B/tile = -10% HBM vs K=320, L1 zero-padded on-chip, 0-ULP!)
+            # Flat + Tail-ND2NZ: [4 kblks x 80 x 32 B = 10,240 B flat NZ | kblk4: 80 x 16 B = 1,280 B ND2NZ]
             u8_2, s8_2 = w2_q.view(U8), w2_s.view(U8)
-            w2q = F.pad(u8_2.view(16, D, 8, 144).permute(2, 0, 1, 3), (0, 16), value=0).contiguous()
-            db_s = w2q.view(8, 16, 64, 80, 5, 32).permute(0, 1, 2, 4, 3, 5).reshape(8, -1).contiguous()
-            del w2q
+            w2q_raw = u8_2.view(16, 64, 80, 8, 144).permute(3, 0, 1, 2, 4)
+            w2_lo = w2q_raw[..., :128].reshape(8, 16, 64, 80, 4, 32).permute(0, 1, 2, 4, 3, 5).reshape(8, 16, 64, 10240)
+            w2_hi = w2q_raw[..., 128:].reshape(8, 16, 64, 1280)
+            db_s = torch.cat([w2_lo, w2_hi], dim=-1).reshape(8, -1).contiguous()
+            del w2_lo, w2_hi, w2q_raw
             db_r = torch.empty_like(db_s)
             dist.all_to_all_single(db_r, db_s)
             del db_s
-            db = db_r.view(128, 64, 12800)
+            db = db_r.view(128, 64, 11520)
 
             w2s = F.pad(s8_2.view(16, D, 8, 9).permute(2, 0, 1, 3), (0, 1), value=127).contiguous()
             dsb_s = w2s.view(8, 16, 64, 5, 16, 5, 2).permute(0, 1, 2, 3, 5, 4, 6).reshape(8, -1).contiguous()
