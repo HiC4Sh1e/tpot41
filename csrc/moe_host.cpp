@@ -106,6 +106,12 @@ constexpr uint64_t kEndBytesSentMoe       = 24ull * 1024ull * 1024ull;          
 constexpr uint32_t kBaseWordsSentIdx      = 6291456u;                           // 24.0 MiB
 constexpr uint32_t kPayloadWordsSentIdx   = 208896u;                            // 816 KiB (0xFF pre-filled!)
 constexpr uint64_t kEndBytesSentIdx       = 25ull * 1024ull * 1024ull;          // 25.0 MiB
+// Wave-69B 2A Disjoint Draft MoE OCP MXFP8 Sentinel PUSH Domain ([25.0 MiB .. 26.25 MiB)):
+//   - 4 KiB self-epoch/status table (zeroed at init, checked via checkSelfSent)
+//   - 1,024 KiB RING=4 x 64 lanes x 8 ranks x 512 B payload (0xFF pre-filled!)
+constexpr uint32_t kBaseWordsSentDraftMoe    = 6553600u;                        // 25.0 MiB
+constexpr uint32_t kPayloadWordsSentDraftMoe = 4u * 64u * kWorld * 128u;        // 262,144 words (1,024 KiB)
+constexpr uint64_t kEndBytesSentDraftMoe     = 26ull * 1024ull * 1024ull + 256ull * 1024ull; // 26.25 MiB
 } // namespace
 
 extern "C" int mega_tp8_launch_comm_bf16(void** ptr, unsigned rows, unsigned rank,
@@ -138,6 +144,7 @@ struct Context {
     bool has_w60a = false;
     bool has_sent_moe = false;
     bool has_sent_idx = false;
+    bool has_sent_draft_moe = false;
 };
 Context ctx;
 
@@ -266,6 +273,10 @@ int checkStream() {
         const int rc_si = checkSelfSent(kBaseWordsSentIdx, "sent_idx");
         if (rc_si != 0) return rc_si;
     }
+    if (ctx.has_sent_draft_moe) {
+        const int rc_sdm = checkSelfSent(kBaseWordsSentDraftMoe, "sent_draft_moe");
+        if (rc_sdm != 0) return rc_sdm;
+    }
     return 0;
 }
 } // namespace
@@ -343,6 +354,14 @@ extern "C" int v41_init(void* comm, int rank, int world, void* stream) {
         CHECK(aclrtMemsetAsync(si_pay, bytes - uint64_t(kBaseWordsSentIdx + kSelfWordsSent) * sizeof(uint32_t),
                                0xFF, uint64_t(kPayloadWordsSentIdx) * sizeof(uint32_t), stream));
     }
+    if (bytes >= kEndBytesSentDraftMoe) {
+        void* sdm_self = static_cast<uint32_t*>(next.windows[rank]) + kBaseWordsSentDraftMoe;
+        CHECK(aclrtMemsetAsync(sdm_self, bytes - uint64_t(kBaseWordsSentDraftMoe) * sizeof(uint32_t),
+                               0, uint64_t(kSelfWordsSent) * sizeof(uint32_t), stream));
+        void* sdm_pay = static_cast<uint32_t*>(next.windows[rank]) + kBaseWordsSentDraftMoe + kSelfWordsSent;
+        CHECK(aclrtMemsetAsync(sdm_pay, bytes - uint64_t(kBaseWordsSentDraftMoe + kSelfWordsSent) * sizeof(uint32_t),
+                               0xFF, uint64_t(kPayloadWordsSentDraftMoe) * sizeof(uint32_t), stream));
+    }
     CHECK(aclrtSynchronizeStream(stream));
 
     HcclChannelDesc desc[kWorld - 1]{};
@@ -391,6 +410,7 @@ extern "C" int v41_init(void* comm, int rank, int world, void* stream) {
     next.has_w60a = (next.min_window_bytes >= kEndBytesW60a);
     next.has_sent_moe = (next.min_window_bytes >= kEndBytesSentMoe);
     next.has_sent_idx = (next.min_window_bytes >= kEndBytesSentIdx);
+    next.has_sent_draft_moe = (next.min_window_bytes >= kEndBytesSentDraftMoe);
     ctx = next;
     return 0;
 }
@@ -460,6 +480,10 @@ extern "C" int project_ffn_tp8_fp32_fp32fn_mx4direct(void** ptr, unsigned rows, 
 
 extern "C" uint32_t v41_build_config() {
     return V41_BUILD_CONFIG_WORD;
+}
+
+extern "C" uint32_t v41_draft_build_config() {
+    return V41_DRAFT_CONFIG_WORD;
 }
 
 extern "C" int v41_check() {

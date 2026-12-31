@@ -112,6 +112,20 @@
 #define V41_CUT2A1_W2_DUAL 0
 #endif
 
+// ----------------------------------------------------------------------------
+// 7. V41_DRAFT_MOE_AR_WIRE: Draft 3L MoE Stage-8 AllReduce wire precision & transport
+//    2 = OCP MXFP8 (32 KiB, 512B/lane) + 0xFFFF Sentinel Direct PUSH (default)
+//    1 = BF16      (51.2 KiB, 800B/lane) + 512B LD_DEV/ST_DEV PULL64
+//    0 = FP32     (102.4 KiB) + PULL64 (strict 0-ULP)
+// ----------------------------------------------------------------------------
+#ifndef V41_DRAFT_MOE_AR_WIRE
+#if V41_STRICT_EXACT
+#define V41_DRAFT_MOE_AR_WIRE 0
+#else
+#define V41_DRAFT_MOE_AR_WIRE 2
+#endif
+#endif
+
 // Bit-packed build config word for runtime Python <-> .so auto-alignment
 // (returned by v41_build_config() in libmoe.so):
 //   bits [0:3]   = V41_STRICT_EXACT      (0/1)
@@ -121,6 +135,7 @@
 //   bits [16:19] = V41_KV_FP8            (0/1)
 //   bits [20:23] = V41_CUT2B_WOB_OVERLAP (0/1)
 //   bits [24:27] = V41_CUT2A1_W2_DUAL    (0/1)
+//   bits [28:31] = V41_DRAFT_MOE_AR_WIRE (0/1/2)
 #define V41_BUILD_CONFIG_WORD                                                  \
     ((uint32_t)(V41_STRICT_EXACT & 0xFu)            |                          \
      ((uint32_t)(V41_MOE_AR_WIRE & 0xFu)     << 4)  |                          \
@@ -128,4 +143,10 @@
      ((uint32_t)(V41_LM_HEAD_PREC & 0xFu)    << 12) |                          \
      ((uint32_t)(V41_KV_FP8 & 0xFu)          << 16) |                          \
      ((uint32_t)(V41_CUT2B_WOB_OVERLAP & 0xFu) << 20) |                        \
-     ((uint32_t)(V41_CUT2A1_W2_DUAL & 0xFu)  << 24))
+     ((uint32_t)(V41_CUT2A1_W2_DUAL & 0xFu)  << 24) |                          \
+     ((uint32_t)(V41_DRAFT_MOE_AR_WIRE & 0xFu) << 28))
+
+// Draft-specific build config word (returned by v41_draft_build_config() in libmoe.so):
+//   bits [4:7] = V41_DRAFT_MOE_AR_WIRE (0/1/2)
+#define V41_DRAFT_CONFIG_WORD                                                  \
+    (((uint32_t)(V41_DRAFT_MOE_AR_WIRE & 0xFu) << 4))

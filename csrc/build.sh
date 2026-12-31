@@ -162,7 +162,7 @@ set_resolved_def() {
         RESOLVED_DEFS+=("${name}=${val}")
     fi
 }
-for _v in V41_STRICT_EXACT V41_MOE_AR_WIRE V41_TARGET_MX4_K V41_LM_HEAD_PREC V41_KV_FP8 V41_CUT2B_WOB_OVERLAP V41_CUT2A1_W2_DUAL; do
+for _v in V41_STRICT_EXACT V41_MOE_AR_WIRE V41_TARGET_MX4_K V41_LM_HEAD_PREC V41_KV_FP8 V41_CUT2B_WOB_OVERLAP V41_CUT2A1_W2_DUAL V41_DRAFT_MOE_AR_WIRE; do
     if [[ -n "${!_v:-}" ]]; then
         set_resolved_def "${_v}=${!_v}"
     fi

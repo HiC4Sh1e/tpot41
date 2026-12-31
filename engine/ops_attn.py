@@ -100,7 +100,7 @@ class NormalAttn:
             wo_a = a.wo[0] if a.wo.ndim == 3 else a.wo
             b_in, sb_in = pack_mx8_weight(a.qkv, 64, tk=512)
             b_q, sb_q = pack_mx8_weight(a.w["wq_b.weight"], 128)
-            b_a, sb_a = pack_mx8_weight(wo_a, 32)
+            b_a, sb_a = pack_mx8_weight(wo_a, 64)
             b_b, sb_b = pack_mx8_weight(a.w["wo_b.weight"], 80)
             a.raw_mx.clear()
             a._mx8 = dict(
@@ -108,8 +108,8 @@ class NormalAttn:
                 sb_in=sb_in.view(28, 10, (64 * 512) // 32),
                 b_q=b_q.view(32, 5, 128 * 256),
                 sb_q=sb_q.view(32, 5, (128 * 256) // 32),
-                b_a=b_a.view(32, 16, 32 * 256),
-                sb_a=sb_a.view(32, 16, (32 * 256) // 32),
+                b_a=b_a.view(16, 16, 64 * 256),
+                sb_a=sb_a.view(16, 16, (64 * 256) // 32),
                 b_b=b_b.view(64, 4, 80 * 256),
                 sb_b=sb_b.view(64, 4, (80 * 256) // 32),
             )

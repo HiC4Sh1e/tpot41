@@ -50,6 +50,7 @@ V41_ENV_SWITCHES = (
     "V41_KV_FP8",
     "V41_CUT2B_WOB_OVERLAP",
     "V41_CUT2A1_W2_DUAL",
+    "V41_DRAFT_MOE_AR_WIRE",
 )
 
 
@@ -93,6 +94,7 @@ def resolve_v41_defines(
         "V41_KV_FP8": 0 if strict_val else 1,
         "V41_CUT2B_WOB_OVERLAP": 0 if strict_val else 1,
         "V41_CUT2A1_W2_DUAL": 0,
+        "V41_DRAFT_MOE_AR_WIRE": 0 if strict_val else 2,
     }
     for k, v in raw.items():
         iv = _parse_c_int(v)
@@ -242,10 +244,7 @@ def load_profiles(profile_path: Path) -> tuple[list[str], dict[str, dict]]:
 def get_op_flags(op_name: str, default_flags: list[str], profiles: dict[str, dict], extra_flags: list[str]) -> list[str]:
     entry = profiles.get(op_name)
     base = list(entry["flags"]) if entry and "flags" in entry else list(default_flags)
-    flags = base + list(extra_flags)
-    if op_name in ("fused_bookend_pairs", "super_draft_pair_a", "super_target_pair_b") and "--remat-frame-args" not in flags:
-        flags.append("--remat-frame-args")
-    return flags
+    return base + list(extra_flags)
 
 
 # ---------------------------------------------------------------------------

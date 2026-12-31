@@ -584,7 +584,7 @@
       "flags": [
         "-O2",
         "--hoist-limit",
-        "12",
+        "14",
         "--reuse-cube-descriptors",
         "--coalesce-scalar-copies",
         "--prune-word-extensions",
@@ -615,7 +615,6 @@
         "--opt-const-reuse",
         "--opt-hot-cold-layout",
         "--opt-outline-cold-leaves",
-        "--remat-frame-args",
         "--pipe-aware-bar",
         "--opt-bar-downgrade",
         "--opt-narrow-mte3-bar",
@@ -628,7 +627,7 @@
         "--vf-flatten-limit",
         "64"
       ],
-      "notes": "Wave-63A SuperKernel A: persistent Draft 3L (JE + L0LUT) + PairA (DraftTail + InputEngram) with hot-cold layout & cold-leaf outlining."
+      "notes": "Wave-69 SuperKernel A: persistent Draft 3L (JE + L0LUT) + PairA (DraftTail + InputEngram) with hot-cold layout, cold-leaf outlining, --hoist-limit 14, and X0 31-GPR unlock."
     },
     "super_target_pair_b": {
       "core_mode": "mixed",
@@ -669,7 +668,6 @@
         "--opt-const-reuse",
         "--opt-hot-cold-layout",
         "--opt-outline-cold-leaves",
-        "--remat-frame-args",
         "--pipe-aware-bar",
         "--opt-bar-downgrade",
         "--opt-narrow-mte3-bar",
@@ -682,7 +680,7 @@
         "--vf-flatten-limit",
         "64"
       ],
-      "notes": "Wave-63A SuperKernel B: persistent Target 40L (comm_prod) + cold-outlined PairB (Verifier + Seed) with hot-cold layout."
+      "notes": "Wave-69 SuperKernel B: persistent Target 40L (comm_prod) + cold-outlined PairB (Verifier + Seed) with hot-cold layout and X0 31-GPR unlock."
     }
   }
 }

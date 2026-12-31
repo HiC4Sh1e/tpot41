@@ -38,6 +38,14 @@ def decode_v41_build_config(word: int) -> dict[str, int]:
         "kv_fp8": (word >> 16) & 0xF,
         "cut2b_wob_overlap": (word >> 20) & 0xF,
         "cut2a1_w2_dual": (word >> 24) & 0xF,
+        "draft_moe_ar_wire": (word >> 28) & 0xF,
+    }
+
+
+def decode_v41_draft_config(word: int) -> dict[str, int]:
+    """Decode bit-packed V41_DRAFT_CONFIG_WORD from csrc/v41_config.h."""
+    return {
+        "draft_moe_ar_wire": (word >> 4) & 0xF,
     }
 
 
@@ -45,12 +53,14 @@ def format_v41_build_config(word: int) -> str:
     """Format decoded V41_BUILD_CONFIG_WORD for startup logging."""
     cfg = decode_v41_build_config(word)
     wire_str = {2: "MXFP8-PUSH", 1: "BF16-PUSH", 0: "FP32-PULL64"}.get(cfg["moe_ar_wire"], f"UNKNOWN({cfg['moe_ar_wire']})")
+    dwire_str = {2: "MXFP8-PUSH", 1: "BF16-PULL64", 0: "FP32-PULL64"}.get(cfg["draft_moe_ar_wire"], f"UNKNOWN({cfg['draft_moe_ar_wire']})")
     lm_str = "MXFP8" if cfg["lm_head_prec"] == 1 else "BF16"
     kv_str = "FP8-544B" if cfg["kv_fp8"] == 1 else "BF16"
     return (
         f"Build config (0x{word:08x}): "
         f"strict_exact={cfg['strict_exact']}, "
         f"moe_ar_wire={cfg['moe_ar_wire']}({wire_str}), "
+        f"draft_moe_ar_wire={cfg['draft_moe_ar_wire']}({dwire_str}), "
         f"target_mx4_k={cfg['target_mx4_k']}, "
         f"lm_head_prec={cfg['lm_head_prec']}({lm_str}), "
         f"kv_fp8={cfg['kv_fp8']}({kv_str}), "
@@ -102,6 +112,14 @@ class DirectReduce:
             self._build_config_fn = None
             self.build_config_word = _LEGACY_STRICT_CONFIG_WORD
         self.build_config = decode_v41_build_config(self.build_config_word)
+        if hasattr(self._lib, "v41_draft_build_config"):
+            self._draft_config_fn = _fn(self._lib, "v41_draft_build_config", restype=ct.c_uint32)
+            self.draft_config_word = int(self._draft_config_fn())
+            self.draft_config = decode_v41_draft_config(self.draft_config_word)
+        else:
+            self._draft_config_fn = None
+            self.draft_config_word = (self.build_config["draft_moe_ar_wire"] & 0xF) << 4
+            self.draft_config = {"draft_moe_ar_wire": self.build_config["draft_moe_ar_wire"]}
         if self.rank == 0:
             print(f"[TPOT41] {format_v41_build_config(self.build_config_word)}", flush=True)
 
