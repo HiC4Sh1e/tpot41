@@ -1,0 +1,12 @@
+#!/bin/bash
+export HCCL_OP_EXPANSION_MODE=${HCCL_OP_EXPANSION_MODE:-HOST_TS}
+set -eu
+cd "$(dirname "$0")"
+export IMAGE=quay.io/ascend/vllm-ascend:deepseek-v4.1-flash-a3
+export DEVS="8 9 10 11 12 13 14 15" HOST=127.0.0.1 PORT=18949 NAME=tpot41-a3
+export MODEL=/mnt/weight/DeepSeek-V4.1-Flash-1017-w4a8-Ascend
+export SERVED_NAME=ds41flash MAX_SEQS=1 PREFIX=1 DROPCACHE=0 BAT_TOKENS=2048 V41_KV32_REPACK=1 GPU_UTIL=0.92
+export DRAFT_GRAPH=${DRAFT_GRAPH:-1} SPEC=1 SP_TOKENS=7 ENGRAM_DEVICE_INDEX=0
+export LOCAL_ENGRAM=${LOCAL_ENGRAM:?Set LOCAL_ENGRAM to the host Engram directory} READY_TIMEOUT=7200 V41_OPP_READY_TIMEOUT=7200 VLLM_ENGINE_READY_TIMEOUT_S=7200
+export V41_PROFILE=${V41_PROFILE:-0}
+bash scripts/serve_a3.sh

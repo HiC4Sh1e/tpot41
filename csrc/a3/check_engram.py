@@ -1,0 +1,31 @@
+import torch
+from engine.a3_spec import SpecA3
+from engine.backbone import Engram,_quant,_collapse
+from types import SimpleNamespace
+spec=SpecA3()
+torch.manual_seed(41)
+def rnd(*shape): return torch.randn(*shape,device="npu")
+w=_quant(rnd(25600,6144).bfloat16())
+weight=rnd(4,5120)
+e=SimpleNamespace(wkv=w,weight=weight,eps=1.e-20)
+for i in range(32):
+    emb=_quant(rnd(1,6,6144).bfloat16())
+    h=rnd(1,6,4,5120).bfloat16()
+    kv=torch.cat([torch.nn.functional.linear(x,w) for x in emb.split(1,1)],1)
+    flat=h.float()
+    dst=torch.empty_like(h)
+    pre=rnd(1,6,4)
+    raw=torch.empty_like(h[:,:,0]).contiguous()
+    spec.bind('check_engram',[kv,weight,flat,dst,pre,raw])()
+    ref=torch.cat([Engram.inject_ref(e,q,x) for q,x in zip(h.split(1,1),emb.split(1,1))],1)
+    torch.testing.assert_close(ref,dst,rtol=0,atol=0)
+    torch.testing.assert_close(_collapse(ref,pre),raw,rtol=0,atol=0)
+    y=torch.empty_like(kv,dtype=torch.float32)
+    flat=h.float()
+    dst.zero_()
+    raw.zero_()
+    spec.bind("check_en_chain",[emb,w,y,weight,flat,dst,pre,raw])()
+    torch.testing.assert_close(kv,y.bfloat16(),rtol=0,atol=0)
+    torch.testing.assert_close(ref,dst,rtol=0,atol=0)
+    torch.testing.assert_close(_collapse(ref,pre),raw,rtol=0,atol=0)
+print('Engram and HC collapse matched exactly for 32 batches of six rows')

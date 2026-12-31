@@ -1,0 +1,37 @@
+# Compiled native libraries & build logs
+csrc/build/
+csrc/build_acc_a5*/
+3rdparty/acc-a5/build/
+*.so
+*.o
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+
+# Ascend runtime scratch & logs
+.ascend_work/
+*.log
+
+# OS / editor files
+.DS_Store
+*.swp
+.vscode/
+
+# A3 deployment state
+a3_runtime/cache/
+a3_runtime/results/
+a3_runtime/preview/
+a3_runtime/trial/
+*.bak*
+*.pid
+
+/ax1229/
+/k7cache/
+/batch7/
+/*.jsonl
+/latency07_*.json
+/ready5
+/split_before.txt
+/split_cal.json
+csrc/a3/build/

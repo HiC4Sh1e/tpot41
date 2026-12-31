@@ -1,0 +1,31 @@
+from engine.a3_spec import SpecA3
+import torch
+torch.set_num_threads(1)
+torch.manual_seed(41)
+spec=SpecA3()
+x=torch.randn(7,5120).bfloat16().npu()
+w=torch.randn(129280,5120,device='npu',dtype=torch.bfloat16)
+z=torch.zeros(129280,256,device='npu',dtype=torch.bfloat16)
+l=x.new_empty((7,129280),dtype=torch.float32)
+scratch=l.new_empty(129280+7*256+16*128)
+ids=x.new_empty(8,dtype=torch.long)
+a=ids.new_zeros(1)
+spec.bind("head7",[l,z,z,scratch,ids,a,x,w])()
+out=torch.cat([t.view(7,-1) for t in l.flatten().split([7*8192]*15+[7*6400])],-1)
+ref=torch.nn.functional.linear(x,w)
+
+assert torch.equal(out.bfloat16(),ref),int((out.bfloat16()!=ref).sum())
+print("PASS head7",ref.numel())
+for trial in range(4):
+ h=torch.randn(1,7,4,5120,device='npu').bfloat16()
+ ff=torch.randn_like(x)[None]
+ pre=torch.randn(1,7,4,device='npu')
+ post=torch.randn_like(pre)
+ comb=torch.randn(1,7,4,4,device='npu')
+ norm=torch.randn(5120,device='npu')
+ out0=(comb.transpose(-1,-2)@h.float()+post.unsqueeze(-1)*ff.float().unsqueeze(-2)).bfloat16()
+ raw=(out0.float()*pre.unsqueeze(-1)).sum(-2).bfloat16().float()
+ gold=(raw*torch.rsqrt(raw.square().mean(-1,keepdim=True)+1.e-20)*norm).bfloat16()
+ spec.bind("epi7",[l,z,z,scratch,ids,a,x,w,h,pre,norm,ff,post,comb])()
+ assert torch.equal(x,gold[0]),int((x!=gold[0]).sum())
+print("PASS epi7")
